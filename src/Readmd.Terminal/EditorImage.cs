@@ -91,6 +91,18 @@ internal static partial class Clipboard
     // keystroke gets here. Copy one format under a single lock, then decode after release.
     internal static EditorPaste ReadForEditor(ClipboardRequest request)
     {
+#if MASRAH_CONTENT
+        var formats = request switch
+        {
+            ClipboardRequest.Image => Masrah.Clipboard.ClipboardFormats.Image,
+            ClipboardRequest.Text => Masrah.Clipboard.ClipboardFormats.Text,
+            _ => Masrah.Clipboard.ClipboardFormats.Image | Masrah.Clipboard.ClipboardFormats.Text
+        };
+        var paste = new Masrah.Clipboard.ClipboardService().ReadAsync(formats).GetAwaiter().GetResult();
+        if (paste.Png != null) return new(EditorImage.Decode(paste.Png));
+        if (paste.Text != null) return new(Text: paste.Text);
+        throw new IOException(request == ClipboardRequest.Text ? "Copy a path first." : "No clipboard image. Try F7 for a local image.");
+#else
         if (!OperatingSystem.IsWindows()) throw new NotSupportedException("Use terminal paste for text or F7 for an image file.");
         const uint dib = 8, dibV5 = 17;
         uint[] formats = request == ClipboardRequest.Text ? [CF_UNICODETEXT] :
@@ -133,6 +145,7 @@ internal static partial class Clipboard
             dib or dibV5 => new(EditorImage.DecodeDib(raw)),
             _ => new(EditorImage.Decode(raw))
         };
+#endif
     }
 
     // CF_UNICODETEXT is NUL terminated; the global allocation may include unused bytes.

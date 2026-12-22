@@ -31,7 +31,7 @@ public sealed partial class TerminalViewer
     }
 
     private static bool IsImportFailure(Exception e) => e is IOException or InvalidDataException or UnauthorizedAccessException
-        or ArgumentException or NotSupportedException or ExternalException;
+        or ArgumentException or NotSupportedException or ExternalException or OperationCanceledException or FormatException;
 
     private void ImagePathKey(KeyEvent key)
     {

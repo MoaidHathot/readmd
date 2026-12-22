@@ -16,14 +16,7 @@ public class RenderingInvariantsTests(ITestOutputHelper output)
 
     private static IEnumerable<string> Documents()
     {
-        var dir = AppContext.BaseDirectory;
-        string? root = null;
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            if (File.Exists(Path.Combine(dir, "Readmd.slnx"))) { root = dir; break; }
-            dir = Path.GetDirectoryName(dir);
-        }
-        if (root is null) throw new FileNotFoundException("repo root");
+        var root = RepoFiles.Root;
         yield return Path.Combine(root, "README.md");
         foreach (var f in Directory.EnumerateFiles(Path.Combine(root, "samples"), "*.md", SearchOption.AllDirectories).OrderBy(f => f))
             yield return f;

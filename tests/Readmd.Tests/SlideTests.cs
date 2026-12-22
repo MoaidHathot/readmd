@@ -6,17 +6,7 @@ namespace Readmd.Tests;
 /// <summary>Presentation mode: SlideDeck splitting rules and the viewer's slide navigation.</summary>
 public class SlideTests
 {
-    private static string RepoFile(params string[] parts)
-    {
-        var dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            var candidate = Path.Combine(new[] { dir }.Concat(parts).ToArray());
-            if (File.Exists(candidate)) return candidate;
-            dir = Path.GetDirectoryName(dir);
-        }
-        throw new FileNotFoundException(string.Join('/', parts));
-    }
+    private static string RepoFile(params string[] parts) => RepoFiles.PathFor(parts);
 
     [Fact]
     public void Splits_on_thematic_breaks_and_slide_comments_but_not_setext_or_fences()

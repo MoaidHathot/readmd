@@ -114,6 +114,8 @@ On supported terminals, headings use negotiated OSC 66 sizing or a native Skia r
 
 For development, run `dotnet test tests/Readmd.Tests -c Release "-p:MasrahRoot=$masrah"`. The Masrah checkout includes a [PTY comparison and visual checks](https://github.com/MoaidHathot/Masrah/blob/main/docs/Markdown.md).
 
+With the newer Masrah content sources the adapter also uses the shared persistent editor buffer, fractional image geometry, shaped headings, WebP animation and explicit platform clipboard providers. Pass `-p:MasrahContent=true` alongside `-p:MasrahVersion=<matching development version>` to build against local packages instead. `READMD_SCROLL_REGIONS=1` opts into verified full-width text scrolling on compatible terminals. The source checkout is required for development APIs beyond the published preview.
+
 ## Usage
 
 ```

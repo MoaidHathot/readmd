@@ -7,17 +7,7 @@ namespace Readmd.Tests;
 /// <summary>Built-in themes, the theme catalog, config validation and the JSON Schema staying in sync with the model.</summary>
 public class ThemeAndConfigToolingTests
 {
-    private static string RepoFile(params string[] parts)
-    {
-        var dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            var candidate = Path.Combine(new[] { dir }.Concat(parts).ToArray());
-            if (File.Exists(candidate)) return candidate;
-            dir = Path.GetDirectoryName(dir);
-        }
-        throw new FileNotFoundException(string.Join('/', parts));
-    }
+    private static string RepoFile(params string[] parts) => RepoFiles.PathFor(parts);
 
     [Fact]
     public void Built_in_themes_are_complete_and_distinct()

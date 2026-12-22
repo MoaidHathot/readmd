@@ -6,6 +6,24 @@ namespace Readmd.Tests;
 
 public class RelativeMediaTests
 {
+#if MASRAH_CONTENT
+    [Fact]
+    public async Task WebpMotionUsesTheOriginalFramesOnlyWhenRequested()
+    {
+        var root = Directory.CreateTempSubdirectory("readmd-animation-");
+        try
+        {
+            var data = Convert.FromBase64String("UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAwAAAwAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAAJWUDhMDwAAAC8DwAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMDwAAAC8DwAAABxDR//4HIqL/AQA=");
+            await File.WriteAllBytesAsync(Path.Combine(root.FullName, "color.webp"), data);
+            string path = Path.Combine(root.FullName, "sample.md");
+            await using var classic = new ImageLoader(root.FullName) { AllowRemote = false };
+            await using var rich = new ImageLoader(root.FullName) { AllowRemote = false, PreserveAnimation = true };
+            Assert.Null((await classic.LoadAsync("color.webp", path)).AnimatedWebP);
+            Assert.Equal(data, (await rich.LoadAsync("color.webp", path)).AnimatedWebP);
+        }
+        finally { root.Delete(true); }
+    }
+#endif
     [Fact]
     public async Task AnIdenticalRelativeUrlCannotReuseAnotherArticlesImageOrCacheAnEarlierFailure()
     {

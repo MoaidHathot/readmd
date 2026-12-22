@@ -22,30 +22,47 @@ internal readonly record struct FocusViewport(int Columns, int Rows, double Widt
 
     public (int Width, int Height) Samples(double cellWidth, double cellHeight, bool fast)
     {
+#if MASRAH_CONTENT
+        return View.Samples(new(cellWidth, cellHeight), fast ? 320_000 : 8_388_608, fast ? .5 : 1);
+#else
         int w = Pixels(X, VisibleColumns, cellWidth), h = Pixels(Y, VisibleRows, cellHeight);
         double budget = fast ? 320_000 : 8_388_608;
         double k = Math.Min(fast ? .5 : 1, Math.Sqrt(budget / ((double)w * h)));
         k = Math.Min(k, 8192.0 / Math.Max(w, h));
         return (Math.Max(VisibleColumns, (int)(w * k)), Math.Max(VisibleRows, (int)(h * k)));
+#endif
     }
+#if MASRAH_CONTENT
+    private Masrah.ImageViewport View => new(new(0, 0, Columns, Rows), Width, Height, PanX, PanY);
+#endif
 
     public static FocusViewport Fit(int columns, int rows, double cellWidth, double cellHeight, int pixelWidth, int pixelHeight,
         double steps, double panX, double panY)
     {
+#if MASRAH_CONTENT
+        var view = Masrah.ImageViewport.Create(new(0, 0, columns, rows), new(cellWidth, cellHeight),
+            Math.Max(1, pixelWidth), Math.Max(1, pixelHeight), Magnification(steps), panX, panY);
+        return new(columns, rows, view.Width, view.Height, view.PanX, view.PanY);
+#else
         double width = Math.Max(1, pixelWidth) / cellWidth, height = Math.Max(1, pixelHeight) / cellHeight;
         double scale = Math.Min(columns / width, rows / height) * Magnification(steps);
         width *= scale; height *= scale;
         double dx = Math.Max(0, (width - columns) / 2), dy = Math.Max(0, (height - rows) / 2);
         return new(columns, rows, width, height, Math.Clamp(panX, -dx, dx), Math.Clamp(panY, -dy, dy));
+#endif
     }
 
     public (double X, double Y) ZoomAt(double delta, double x, double y)
     {
+#if MASRAH_CONTENT
+        return View.Anchor(Magnification(delta), x, y);
+#else
         // Keep the point under the pointer fixed, except where doing so would expose an edge.
         if (x < Left || y < Top || x >= Left + Width || y >= Top + Height) { x = Columns * .5; y = Rows * .5; }
         double factor = Magnification(delta);
         double dx = x - Columns * .5, dy = y - Rows * .5;
         return ((PanX + dx) * factor - dx, (PanY + dy) * factor - dy);
+#endif
     }
 }
 

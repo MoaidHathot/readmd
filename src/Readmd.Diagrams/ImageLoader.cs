@@ -190,6 +190,10 @@ public sealed class ImageLoader : IAsyncDisposable
                 ? DiagramResult.Fail(key, "Could not decode image")
                 : new DiagramResult(key, DiagramStatus.Ready, png, svg, w, h, null)
                 {
+#if MASRAH_CONTENT
+                    AnimatedWebP = PreserveAnimation && raw.Length <= MaxRemoteBytes && (long)w * h <= 4_000_000 &&
+                        raw.Length > 20 && raw.AsSpan().StartsWith("RIFF"u8) && raw.AsSpan(8).StartsWith("WEBPVP8X"u8) && (raw[20] & 2) != 0 ? raw : null,
+#endif
                     AnimatedGif = PreserveAnimation && raw.Length <= MaxRemoteBytes && raw.AsSpan().StartsWith("GIF89a"u8)
                         && (long)w * h <= 4_000_000 ? raw : null
                 };

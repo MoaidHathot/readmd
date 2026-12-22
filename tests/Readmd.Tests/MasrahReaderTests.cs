@@ -161,12 +161,9 @@ public class MasrahReaderTests
     [Fact]
     public void AllInteractiveSamplesRenderNarrowWideAndAfterThemeAndGraphicsChanges()
     {
-        var root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "Readmd.slnx"))) root = root.Parent;
-        Assert.NotNull(root);
         foreach (var name in new[] { "README.md", "samples/demo.md", "samples/diagrams.md", "samples/slides.md" })
         {
-            var text = File.ReadAllText(Path.Combine(root.FullName, name));
+            var text = File.ReadAllText(RepoFiles.PathFor(name));
             var v = Reader(text);
             foreach (var w in new[] { 40, 80, 132 })
             {

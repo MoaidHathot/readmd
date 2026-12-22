@@ -108,6 +108,9 @@ public sealed partial class TerminalViewer
             { SetStatus("Disk file unavailable: " + ex.Message, 4); }
         }
         DiscardDraftImages();
+#if MASRAH_CONTENT
+        _editor.Dispose();
+#endif
         _editor = null; _editFile = null;
         _confirmClose = _previewOnly = false;
         _sourcePane = _previousSource; _sidebar = _previousSidebar;
@@ -185,10 +188,18 @@ public sealed partial class TerminalViewer
         { ScrollBy(key.Kind == KeyKind.MouseScrollDown ? _wheelLines : -_wheelLines); return; }
         var input = EditorInput(key);
         if (input == null) return;
+#if MASRAH_CONTENT
+        var before = editor.Revision;
+#else
         var before = editor.Text;
+#endif
         _editorMessage = null;
         if (!editor.Handle(input) && input is PasteInput or KeyInput { IsText: true }) _editorMessage = "Document size limit reached";
+#if MASRAH_CONTENT
+        if (before != editor.Revision) _previewAt = Environment.TickCount64 + 60;
+#else
         if (!ReferenceEquals(before, editor.Text)) _previewAt = Environment.TickCount64 + 60;
+#endif
         else if (_previewAt == long.MaxValue) FollowEditor();
     }
 

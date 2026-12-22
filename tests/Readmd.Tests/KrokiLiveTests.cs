@@ -9,17 +9,7 @@ namespace Readmd.Tests;
 /// </summary>
 public class KrokiLiveTests
 {
-    private static string RepoFile(params string[] parts)
-    {
-        var dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            var candidate = Path.Combine(new[] { dir }.Concat(parts).ToArray());
-            if (File.Exists(candidate)) return candidate;
-            dir = Path.GetDirectoryName(dir);
-        }
-        throw new FileNotFoundException(string.Join('/', parts));
-    }
+    private static string RepoFile(params string[] parts) => RepoFiles.PathFor(parts);
 
     private static DiagramRenderer NewRenderer() => new(new DiagramRendererOptions
     {

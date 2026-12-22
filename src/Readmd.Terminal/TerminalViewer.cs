@@ -762,6 +762,9 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         {
             _revision++;
             ClearDiagramCaches();
+#if MASRAH_CONTENT
+            _typography?.Dispose(); _typography = null;
+#endif
         }
         if (_imageLoader is not null) await _imageLoader.DisposeAsync();
         _lifetimeCts.Dispose();

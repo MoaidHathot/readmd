@@ -30,6 +30,9 @@ public sealed record DiagramResult(
 
     /// <summary>Original encoded GIF, only retained by a viewer that requested motion.</summary>
     public byte[]? AnimatedGif { get; init; }
+#if MASRAH_CONTENT
+    public byte[]? AnimatedWebP { get; init; }
+#endif
 
     public static DiagramResult Pending(string key) =>
         new(key, DiagramStatus.Pending, null, null, 0, 0, null);

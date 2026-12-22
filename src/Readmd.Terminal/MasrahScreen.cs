@@ -42,6 +42,15 @@ internal sealed class MasrahScreen : AnsiScreen
     internal Canvas Grid { get; private set; } = new(1, 1);
     internal RenderStats Stats => writer?.Stats ?? default;
     internal TextSizingProbe TextSizing { get; } = new();
+#if MASRAH_CONTENT
+    private readonly bool allowScroll = Environment.GetEnvironmentVariable("READMD_SCROLL_REGIONS") == "1";
+    internal void ScrollHint(int rows, int delta)
+    {
+        if (!allowScroll || TmuxPassthrough || writer == null) return;
+        writer.AllowScrollRegions = true;
+        Grid.HintScroll(new(0, 0, Width, rows), delta);
+    }
+#endif
     public override string CaptureBuffer => last;
     public MasrahScreen() { }
     public MasrahScreen(int width, int height) : base(width, height) => capture = true;

@@ -10,17 +10,7 @@ namespace Readmd.Tests;
 /// </summary>
 public class SampleFilesTests
 {
-    private static string Repo(params string[] parts)
-    {
-        var dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && dir is not null; i++)
-        {
-            var candidate = Path.Combine(new[] { dir }.Concat(parts).ToArray());
-            if (File.Exists(candidate) || Directory.Exists(candidate)) return candidate;
-            dir = Path.GetDirectoryName(dir);
-        }
-        throw new FileNotFoundException(string.Join('/', parts));
-    }
+    private static string Repo(params string[] parts) => RepoFiles.PathFor(parts);
 
     [Fact]
     public void Diagram_zoo_covers_many_kinds_and_every_fence_is_recognised()

@@ -20,9 +20,13 @@
   <ItemGroup Condition="'$(MasrahRoot)' != ''">
     <ProjectReference Include="$(MasrahRoot)/src/Masrah.Markdown/Masrah.Markdown.csproj" />
     <ProjectReference Include="$(MasrahRoot)/src/Masrah.Imaging.Stb/Masrah.Imaging.Stb.csproj" />
+    <ProjectReference Include="$(MasrahRoot)/src/Masrah.Clipboard/Masrah.Clipboard.csproj" Condition="'$(MasrahContent)' == 'true'" />
+    <ProjectReference Include="$(MasrahRoot)/src/Masrah.Media/Masrah.Media.csproj" Condition="'$(MasrahContent)' == 'true'" />
   </ItemGroup>
   <ItemGroup Condition="'$(MasrahRoot)' == '' and '$(MasrahVersion)' != ''">
     <PackageReference Include="Masrah.Markdown" Version="[$(MasrahVersion)]" />
     <PackageReference Include="Masrah.Imaging.Stb" Version="[$(MasrahVersion)]" />
+    <PackageReference Include="Masrah.Clipboard" Version="[$(MasrahVersion)]" Condition="'$(MasrahContent)' == 'true'" />
+    <PackageReference Include="Masrah.Media" Version="[$(MasrahVersion)]" Condition="'$(MasrahContent)' == 'true'" />
   </ItemGroup>
 </Project>
