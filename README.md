@@ -14,6 +14,7 @@ dnx readmd report.md --browser       # view in the browser (full fidelity)
 | How | Command |
 | --- | --- |
 | Run once, no install (.NET 10 SDK) | `dnx readmd README.md` |
+| Masrah preview | `dnx readmd@0.10.0-preview.1 -- --masrah --offline README.md` |
 | .NET global tool | `dotnet tool install -g readmd` |
 | Standalone binary (no .NET needed) | Download `readmd-<version>-<os>-<arch>.zip`/`.tar.gz` from the [releases](https://github.com/MoaidHathot/readmd/releases) and put `readmd` on your `PATH` |
 | Scoop (Windows) | `scoop install https://github.com/MoaidHathot/readmd/releases/latest/download/readmd.json` |
@@ -45,6 +46,74 @@ Standalone builds are self-contained single-file executables for Windows, Linux 
 - **Export & piping**: `--export` writes a self-contained `.html` or `.pdf`; with a redirected stdout (or stdin via `-`) it renders to text, so `readmd file.md | less -R` and `cat file.md | readmd -` just work.
 - **Presentation mode** (`--slides`, or `Ctrl+S` in any document): one slide per `---` / `<!-- slide -->`, centred on screen with a slide counter and a clock; `<!-- pause -->` reveals a slide step by step, `<!-- notes … -->` (or a `???` line) holds speaker notes shown with `N`; `n`/`p`, `Space`, arrows and `5gg` navigate. `--slides --print` prints a handout.
 
+## Experimental Masrah reader
+
+The prerelease includes both readers. Add `--masrah` to use [Masrah](https://github.com/MoaidHathot/Masrah) for native graphics, responsive galleries and local editing. Try `V` for source, `i` to edit, and `v` to inspect an image.
+
+```sh
+dotnet tool install -g readmd --version 0.10.0-preview.1
+readmd --masrah --offline --background solid README.md
+```
+
+When developing both projects side by side:
+
+```powershell
+$masrah = (Resolve-Path ../Masrah).Path
+dotnet build Readmd.slnx -c Release "-p:MasrahRoot=$masrah"
+dotnet src/Readmd.Cli/bin/Release/net10.0/readmd.dll --masrah --offline --root "$masrah" "$masrah/docs/Reader.md"
+```
+
+For a package-only build, use `-p:WithMasrah=true` for the pinned release dependencies, or `-p:MasrahVersion=<exact-version>` instead of `MasrahRoot`. The ordinary source build is classic only. Set `--background solid` for exact theme colors. Try 120×40 or larger.
+
+![readmd with native heading typography, TextMate code, an alert, and two real images inside a table](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.1/samples/masrah.png)
+
+| Control | Effect in the Masrah reader |
+| --- | --- |
+| `w` | Toggle a compact page and your original width. From a custom narrower width, temporarily expand to full. You can also click the width in the footer. |
+| `V` | Syntax-colored Markdown source pane (74 available columns). Click a source line to jump, or drag the divider to resize it. |
+| `i` or `:edit` | Edit the current local Markdown file. The rendered preview updates as you type. |
+| `Ctrl`+wheel or `+` / `-` | Resize inline images, diagrams and galleries. `:zoom reset` restores the base size. |
+| `v` or click an unlinked image | Inspect at full size. Wheel to zoom around the pointer, drag to pan, `0` to fit, Esc to return. |
+| `E` | Expand the top code block or table. Use arrows to pan, `w` to wrap, `y` to copy, Esc to return. Code headers also have **Copy** and **Expand** actions. |
+| `P` | Pause or resume visible GIFs. `NO_MOTION` or `REDUCE_MOTION` starts paused. |
+| Pointer | Hover for link destinations; click a footnote for a preview, Enter to jump. Click or drag the scrollbar to move through a long document. |
+
+### Live editing
+
+![Syntax-colored Markdown and its live preview](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.1/samples/masrah-editor.png)
+
+Open a local Markdown document with `--masrah`. Press `i` directly, or `V` and then `i`. The block cursor shows the insertion point. In edit mode `q`, `:`, `V` and the reading shortcuts insert ordinary text. `EDIT*` marks unsaved work.
+
+* Use the arrows, Home/End, Page Up/Down and mouse to move. Shift selects, Ctrl+A selects all, Ctrl+Z undoes and Ctrl+Y redoes. Tab inserts a literal tab. Click the preview to jump to the corresponding source line.
+* **Ctrl+S** or **F2** saves. **Ctrl+P** or **F4** switches to a full preview and back. Narrow windows use the whole view for the editor. Outside edit mode, Ctrl+S toggles slides as before.
+* **Ctrl+V** pastes a Windows clipboard image, or text if no image is available, when the terminal forwards the keystroke. [Windows Terminal](https://learn.microsoft.com/windows/terminal/customize-settings/actions#paste) normally handles Ctrl+V itself and sends only text. Use **F6** to paste a screenshot directly. Terminal-supplied text is always inserted as text.
+* **F7** imports a local PNG, JPEG, WebP or BMP on any platform. Type or paste a path and press Enter. Relative paths start beside the document.
+* **Esc** leaves editing. With unsaved changes, choose `S` to save and close, `D` to discard, or Esc to continue. A changed disk file blocks saving and the draft stays open. Use Ctrl+A, Ctrl+C to copy it before discarding if needed.
+
+For a standalone picture, insert it on a blank line. A short selection supplies the description. You can edit the generated `![Pasted image](assets/image-….png)` link and preview the picture before saving. Ctrl+Z undoes the insertion as one edit. Only referenced images are written as new PNGs in `assets/` beside the Markdown file on save. Discarding or undoing before saving leaves no files. Inputs are limited to 32 megapixels and 32 MiB per encoded image; the draft holds up to 64 images or 64 MiB of PNGs.
+
+The editor checks that the original file still matches the opened bytes, writes a sibling temporary file and replaces the original. Supported inputs are local `.md`, `.markdown`, `.mdown` and `.mkd` files under the reader root, up to two million normalized UTF-16 units. UTF-8 (with or without BOM) and BOM-marked UTF-16/32 are supported. Existing line ending conventions and final newline choice are retained. Remote cache entries, links through symlinks and unsupported files stay read-only. During editing, existing cached illustrations can appear; new external diagram and image requests wait until you return to the reader.
+
+### Reading width
+
+Masrah fills the available document pane with up to four columns of padding per side. On a 270-column terminal the default page is **261 columns**; `--width full` uses 269, reserving the last column for the scrollbar and terminal autowrap. Opening the outline or source pane recalculates the usable area. Classic mode starts at full width.
+
+```sh
+readmd --masrah --width 90% report.md          # percentage of the document pane
+readmd --masrah -w 180 --image-rows 32 report.md
+readmd --masrah --width 0 report.md            # full width, even with a config cap
+```
+
+While reading, `:width` reports the current setting and usable columns. `:width 85%`, `:width 160`, `:width full`, `:width auto` and `:width reset` take effect immediately. Reset restores the command-line or configured setting. `:image-rows 32` caps inline pictures and gallery plates; `:image-rows auto` restores adaptive sizing. Use `maxWidth` and `maxImageRows` in `.readmd.json` for persistent defaults. With redirected `--print`, a numeric width can also extend the normal 100-column fallback.
+
+Masrah's automatic thumbnail limit is one third of the visible page, clamped to **6–18 rows**. On wide screens, repeating two-column caption/image galleries can fit four across. Ctrl+wheel resizes inline media within the available width. To see finer detail, press `v`: wheel and Ctrl+wheel zoom around the pointer from **25% to 800%** of fit, `+`/`-` zoom at the center, and `0` resets.
+
+The terminal controls the font size. In Windows Terminal use **Ctrl+plus**, **Ctrl+minus** and **Ctrl+0**. While readmd captures the mouse, wheel events go to the reader. Run `:mouse off` to use the terminal's own Ctrl+wheel zoom where supported, and `:mouse on` to resume reader scrolling and clicks.
+
+On supported terminals, headings use negotiated OSC 66 sizing or a native Skia raster. Searching and marking restore ordinary text at those locations. Display equations use the embedded KaTeX assets if the local PDF runtime is already available. Alternatively set `READMD_MATH_BROWSER=msedge` or `chrome` to use an installed browser with Node.js. Math rendering uses an offline page, has no download step, and falls back to Unicode. Set `READMD_BIDI=logical` for terminals that already reorder bidirectional text. With `--graphics none`, text is used for images and diagrams.
+
+For development, run `dotnet test tests/Readmd.Tests -c Release "-p:MasrahRoot=$masrah"`. The Masrah checkout includes a [PTY comparison and visual checks](https://github.com/MoaidHathot/Masrah/blob/main/docs/Markdown.md).
+
 ## Usage
 
 ```
@@ -69,6 +138,7 @@ Options:
                        (e.g. `readmd f.md --color always | less -R`).
   -g, --graphics <m>   Inline image protocol: auto (detect), sixel, kitty, iterm2,
                        half-block, or none.
+      --masrah         Use the experimental document renderer in Masrah-enabled builds.
       --ascii          Plain ASCII glyphs instead of box drawing and symbols.
       --offline        Never touch the network (no remote images, no online diagram service).
       --no-watch       Don't live-reload on change (W toggles at runtime).
@@ -76,8 +146,8 @@ Options:
   +N, +/pattern        Open at source line N / at the first match for pattern.
       --root <dir>     Directory local links/images may reach (default: the
                        document's folder), so ../sibling.md links work in a wiki.
-  -w, --width <cols>   Maximum reading width (content is centred when the terminal
-                       is wider); also the wrap width for --print.
+  -w, --width <width>  auto, full, 0, a percentage, or a cap of at least 20 columns.
+      --image-rows <n> Inline image height limit, 1–128 rows or 0 for automatic.
       --theme <theme>  Color theme: dark, light, or auto (auto honors COLORFGBG,
                        else defaults to dark).
       --background <b>  'solid' paints a solid themed background (overrides terminal
@@ -163,10 +233,10 @@ Vim-style motions are supported throughout (with count prefixes: `5j`, `12gg`), 
 | `Tab` / `Shift+Tab`, `Enter` | Cycle visible links / open the active (or first) one | `←` / `→` (or `Backspace`) | Back / forward (history, scroll restored) |
 | `Ctrl+P` | Quick-open a file under the root (fuzzy, recent first) | `Ctrl+G` | Search across all files (opens at the matching line) |
 | `]f` / `[f` | Next / previous file (launch set, or the folder's `.md` siblings) | | |
-| click / `Ctrl`+click | Follow a link (Ctrl skips the confirm) | `Ctrl` + mouse wheel, `+` / `-` | Zoom diagrams in / out |
+| click / `Ctrl`+click | Follow a link (Ctrl skips the confirm) | `Ctrl` + mouse wheel, `+` / `-` | Zoom inline pictures and diagrams |
 | `y` | Copy the top block (code without gutter, diagram source, table as text) | `Y` | Copy the whole document source |
 | `za` / `zc` / `zo` | Fold toggle / close / open the top section or `<details>` | `zM` / `zR` | Fold / unfold everything |
-| `s` | Diagram: toggle image ↔ source | `v` | Focus an image (zoom/pan, `n`/`p` next/prev, `o` app, `b` browser) |
+| `s` | Diagram: toggle image ↔ source | `v` | Focus an image. `n`/`p` or PageDown/PageUp step through ready pictures; ←/→ step at fit and pan when zoomed. `0` resets zoom; Esc returns. |
 | `[` | Cycle themes (`themeCycle` in config, else all) | `]` | Toggle solid / transparent background |
 | `o` | Open in browser | `m` | Mark mode: drag to select; `y`, `Enter` or right-click copies |
 | `r` | Re-render | `:` | Command line — `Tab` completes, `:help commands` lists everything (see below) |
@@ -177,8 +247,9 @@ Vim-style motions are supported throughout (with count prefixes: `5j`, `12gg`), 
 
 #### `:` commands
 
-Press `:` and type a command; `Tab` completes names and aliases, `↑`/`↓` recall history, and
-`:help commands` (or `Tab` inside `?`) shows this list in the viewer.
+Press `:` for live suggestions. Type part of a command, theme, setting, graphics mode, width, `:edit` path or heading anchor. Use ↑/↓ to choose and Tab to insert; click a suggestion or press Enter on a highlighted row to fill it. Enter on the completed line runs it. Ctrl+P/N recalls history and restores your draft; ↑ on an empty prompt also recalls the last command.
+
+Left/Right moves one grapheme, Ctrl+Left/Right by word, Home/End to either end. Shift extends the selection. Backspace/Delete remove text on either side. Ctrl+Backspace or Ctrl+W deletes the previous word; Ctrl+Delete or Alt+D deletes the next. Ctrl+U/K cuts back to the start or forward to the end. Ctrl+A selects all. Esc cancels. `:help commands` (or Tab inside `?`) shows the catalog.
 
 | Command | Does |
 | --- | --- |
@@ -188,8 +259,10 @@ Press `:` and type a command; `Tab` completes names and aliases, `↑`/`↓` rec
 | `:watch`, `:nowatch`, `:follow` (`:tail`) | Live reload on / off · follow mode (jump to the end on every change) |
 | `:export [out.html \| out.pdf]` (`:write`, `:w`), `:browser` | Export next to the document · open it in the browser |
 | `:fold` (`:zc`), `:unfold` (`:zo`), `:foldall` (`:zm`), `:unfoldall` (`:zr`) | Fold the top section / `<details>`, or everything |
-| `:copy [all]` (`:yank`, `:y`), `:source` (`:s`), `:zoom [level]` | Copy the top block or the document · diagram image ↔ source · diagram zoom (no level: reset) |
-| `:theme [name]`, `:graphics <mode>`, `:width <cols \| 0>`, `:ascii [on \| off]` | Switch theme (none: cycle) · `sixel` `kitty` `iterm2` `half-block` `none` · reading width · ASCII glyphs |
+| `:copy [all]` (`:yank`, `:y`), `:source` (`:s`), `:zoom [level\|reset]` | Copy the top block or the document · diagram image ↔ source · inline image zoom (`6` doubles, `-6` halves) |
+| `:mouse off`, `:mouse on` | Give the terminal control of the mouse or return it to the reader. |
+| `:theme [name]`, `:graphics <mode>`, `:ascii [on \| off]` | Switch theme (none: cycle) · `sixel` `kitty` `iterm2` `half-block` `none` · ASCII glyphs |
+| `:width [width]`, `:image-rows [rows]` | Show or change reading width and maximum image height. See [Reading width](#reading-width). |
 | `:set <option>[=value]` | `theme`, `graphics`, `width`, `ascii`, `wheel`, `bg` (`solid` / `terminal`) |
 | `:slides [on \| off]` (`:present`), `:slide <N>`, `:notes` | Presentation mode · go to slide N · toggle speaker notes |
 | `:help [commands]` (`:h`), `:commands`, `:q` (`:quit`, `:exit`) | Keybindings / command list · quit |
@@ -265,7 +338,8 @@ completion and validation via `"$schema"`.
   "watch": true,              // live reload
   "rememberPosition": true,   // resume where you left off (state in XDG_STATE_HOME / %LOCALAPPDATA%)
   "scrollbar": true,
-  "maxWidth": 100,            // reading width in columns (0/absent = full terminal width)
+  "maxWidth": "auto",         // "90%", fixed cap such as 180, or 0 for full
+  "maxImageRows": 0,          // automatic, or a fixed maximum such as 32
   "lineNumbers": true,        // line-number gutter in code blocks
   "tabSize": 4,               // tab stop for tabs inside code blocks
   "smartPunctuation": false,  // “smart” quotes, – dashes and … ellipses
@@ -299,7 +373,7 @@ completion and validation via `"$schema"`.
 Remappable actions: `quit`, `scrollDown`, `scrollUp`, `halfPageDown`, `halfPageUp`, `pageDown`,
 `pageUp`, `goTop`, `goBottom`, `search`, `searchNext`, `searchPrev`, `clearSearch`, `toc`,
 `tocSidebar`, `back`, `forward`, `followLink`, `linkHints`, `nextLink`, `prevLink`, `copyLinkUrl`,
-`openInBrowser`, `viewImage`, `selectionMode`, `rerender`, `toggleTheme`, `toggleBackground`,
+`openInBrowser`, `viewImage`, `selectionMode`, `rerender`, `toggleTheme`, `toggleBackground`, `toggleWidth`,
 `help`, `nextHeading`, `prevHeading`, `nextBlock`, `prevBlock`, `nextCode`, `prevCode`,
 `nextImage`, `prevImage`, `yank`, `yankAll`, `foldToggle`, `foldClose`, `foldOpen`, `foldAll`,
 `unfoldAll`, `toggleDiagramSource`, `command`, `export`, `quickOpen`, `projectSearch`, `zoomIn`,
@@ -372,11 +446,11 @@ dotnet run --project src/Readmd.Cli -- samples/demo.md            # terminal
 dotnet run --project src/Readmd.Cli -- samples/demo.md --browser  # browser
 
 # Pack & install the tool locally
-dotnet pack src/Readmd.Cli -c Release -o artifacts/nupkg
-dotnet tool install --global --add-source artifacts/nupkg readmd
+dotnet pack src/Readmd.Cli -c Release -p:WithMasrah=true -o artifacts/nupkg
+dotnet tool install --tool-path artifacts/bin --source artifacts/nupkg readmd --version 0.10.0-preview.1
 ```
 
-`samples/demo.md` exercises every feature (TOC, tables, task lists, alerts, code, mermaid, D2, math, multi-file links). CI (GitHub Actions) builds and tests on Windows, macOS, and Linux, and packs the tool.
+`samples/demo.md` exercises every feature (TOC, tables, task lists, alerts, code, mermaid, D2, math, multi-file links). CI builds and tests both configurations on Windows, macOS and Linux, then installs and exercises the packed tool. See [publishing a release](packaging/RELEASING.md).
 
 `tools/SixelView` is a dev-only diagnostic that decodes the terminal's Sixel/ANSI output back to PNG for visual verification; it is not part of the shipped tool.
 

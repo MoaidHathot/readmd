@@ -61,7 +61,7 @@ function Invoke-Step {
 
 # 1) Build
 Invoke-Step "Restoring & building ($Configuration)" {
-    dotnet build $solution --configuration $Configuration --nologo
+    dotnet build $solution --configuration $Configuration -p:WithMasrah=true --nologo
 }
 
 # 2) Test
@@ -69,14 +69,14 @@ if ($SkipTests) {
     Write-Host "==> Skipping tests (-SkipTests)" -ForegroundColor Yellow
 } else {
     Invoke-Step "Running tests" {
-        dotnet test $testProj --configuration $Configuration --no-build --nologo
+        dotnet test $testProj --configuration $Configuration -p:WithMasrah=true --no-build --nologo
     }
 }
 
 # 3) Pack
 if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
 Invoke-Step "Packing the readmd tool" {
-    dotnet pack $cliProj --configuration $Configuration --no-build --output $outDir --nologo
+    dotnet pack $cliProj --configuration $Configuration -p:WithMasrah=true --no-build --output $outDir --nologo
 }
 
 $package = Get-ChildItem -Path $outDir -Filter '*.nupkg' |

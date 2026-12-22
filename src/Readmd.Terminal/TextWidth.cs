@@ -44,6 +44,8 @@ internal static class TextWidth
     {
         if (string.IsNullOrEmpty(s) || charCount <= 0) return 0;
         if (charCount >= s.Length) return Of(s);
+        // Regex indices are UTF-16 and may end in the middle of an astral scalar.
+        if (char.IsHighSurrogate(s[charCount - 1]) && char.IsLowSurrogate(s[charCount])) charCount--;
         return Of(s[..charCount]);
     }
 
@@ -73,7 +75,8 @@ internal static class TextWidth
     {
         if (element.Length == 0) return 0;
         // A cluster's width is governed by its first scalar; combining marks/selectors add 0.
-        int cp = char.ConvertToUtf32(element, 0);
+        if (!System.Text.Rune.TryGetRuneAt(element, 0, out var rune)) return 1;
+        int cp = rune.Value;
         if (cp == 0) return 0;
         if (cp < 0x20 || cp == 0x7F) return cp == '\t' ? 1 : 0;   // controls take no cell (tabs are expanded upstream)
         if (IsZeroWidth(cp)) return 0;
@@ -105,6 +108,7 @@ internal static class TextWidth
     public static string TrimToWidth(string s, int maxWidth)
     {
         if (maxWidth <= 0 || string.IsNullOrEmpty(s)) return "";
+        if (s.AsSpan().IndexOfAnyExceptInRange(' ', '~') < 0) return s[..Math.Min(s.Length, maxWidth)];
         int width = 0;
         var sb = new System.Text.StringBuilder(s.Length);
         foreach (var g in Graphemes(s))

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -23,7 +24,7 @@ public enum ColorMode
 /// wrapped in synchronized-output markers (DEC 2026) and only rows whose content changed since the
 /// previous frame are written, so scrolling and status updates never tear or flicker.
 /// </summary>
-public sealed class AnsiScreen : IDisposable
+public class AnsiScreen : IDisposable
 {
     private readonly Stream _stdout;
     private bool _restored;
@@ -32,6 +33,7 @@ public sealed class AnsiScreen : IDisposable
     private readonly StringBuilder _preamble = new(1024);
     private readonly List<StringBuilder> _rows = [];
     private readonly List<string> _lastRows = [];
+    private ArrayBufferWriter<byte>? _output;
     private StringBuilder _current;
     private bool _invalidateAll = true;
     private int _frameWidth, _frameHeight;
@@ -42,7 +44,6 @@ public sealed class AnsiScreen : IDisposable
     private readonly bool _capture;
     private int _capW;
     private int _capH;
-    private readonly StringBuilder _captureBuffer = new(64 * 1024);
 
     /// <summary>Colour depth used for SGR output.</summary>
     public ColorMode Colors { get; set; } = ColorMode.TrueColor;
@@ -64,7 +65,7 @@ public sealed class AnsiScreen : IDisposable
         _frameWidth = width; _frameHeight = height;
     }
 
-    private AnsiScreen(int width, int height)
+    protected AnsiScreen(int width, int height)
     {
         _capture = true;
         _capW = width;
@@ -75,12 +76,12 @@ public sealed class AnsiScreen : IDisposable
     }
 
     /// <summary>The accumulated escape/text stream (capture mode only).</summary>
-    public string CaptureBuffer
+    public virtual string CaptureBuffer
     {
         get
         {
             // In capture mode BeginFrame resets; the buffer contains the current frame fully.
-            var sb = new StringBuilder(_captureBuffer.ToString());
+            var sb = new StringBuilder();
             sb.Append(_preamble);
             foreach (var r in _rows) sb.Append(r);
             return sb.ToString();
@@ -117,8 +118,10 @@ public sealed class AnsiScreen : IDisposable
         RestoreInputMode();
     }
 
+    internal volatile bool OwnerHandlesCancel;
     private void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
     {
+        if (OwnerHandlesCancel) { e.Cancel = true; return; }
         // Best-effort restore; the viewer's own handler decides whether to cancel termination.
         Dispose();
         RestoreInputMode();
@@ -145,7 +148,7 @@ public sealed class AnsiScreen : IDisposable
         return changed;
     }
 
-    public void BeginFrame()
+    public virtual void BeginFrame()
     {
         _preamble.Clear();
         foreach (var r in _rows) r.Clear();
@@ -154,13 +157,12 @@ public sealed class AnsiScreen : IDisposable
         if (_rows.Count > _frameHeight) { _rows.RemoveRange(_frameHeight, _rows.Count - _frameHeight); _invalidateAll = true; }
         while (_rows.Count < _frameHeight) _rows.Add(new StringBuilder(256));
         _current = _preamble;
-        if (_capture) _captureBuffer.Clear();
     }
 
     /// <summary>Forces the next flush to write every row (after a hard clear, resize, overlay change…).</summary>
-    public void InvalidateAll() => _invalidateAll = true;
+    public virtual void InvalidateAll() => _invalidateAll = true;
 
-    public AnsiScreen MoveTo(int row, int col)
+    public virtual AnsiScreen MoveTo(int row, int col)
     {
         if (row >= 0 && row < _rows.Count)
         {
@@ -176,11 +178,11 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen ClearScreen() { _preamble.Append("\e[2J\e[H"); _invalidateAll = true; return this; }
-    public AnsiScreen ClearLine() { _current.Append("\e[2K"); return this; }
+    public virtual AnsiScreen ClearScreen() { _preamble.Append("\e[2J\e[H"); _invalidateAll = true; return this; }
+    public virtual AnsiScreen ClearLine() { _current.Append("\e[2K"); return this; }
     /// <summary>Clears from the cursor to the end of the line, filling with the current background.</summary>
-    public AnsiScreen ClearLineToEnd() { _current.Append("\e[K"); return this; }
-    public AnsiScreen Reset() { _current.Append("\e[0m"); return this; }
+    public virtual AnsiScreen ClearLineToEnd() { _current.Append("\e[K"); return this; }
+    public virtual AnsiScreen Reset() { _current.Append("\e[0m"); return this; }
 
     /// <summary>
     /// Clears the entire screen including any Sixel/graphics pixels. Per-line text clears do not
@@ -188,7 +190,7 @@ public sealed class AnsiScreen : IDisposable
     /// Sends a kitty graphics-delete plus an erase-display, which together cover the common
     /// graphics-capable terminals (Windows Terminal, WezTerm, kitty, foot, …).
     /// </summary>
-    public AnsiScreen HardClear()
+    public virtual AnsiScreen HardClear()
     {
         _preamble.Append(Passthrough("\e_Ga=d,d=A,q=2\e\\"));  // kitty: delete all images and free them
         _preamble.Append("\e[2J\e[H");    // erase display, cursor home
@@ -200,7 +202,7 @@ public sealed class AnsiScreen : IDisposable
     /// Fills the entire screen with a solid background color (overriding terminal transparency).
     /// Sets the background, then erases every row so each cell carries the color.
     /// </summary>
-    public AnsiScreen FillBackground(Rgb background, int rows, int columns)
+    public virtual AnsiScreen FillBackground(Rgb background, int rows, int columns)
     {
         for (int r = 0; r < rows; r++)
         {
@@ -212,7 +214,7 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen SetForeground(Rgb c)
+    public virtual AnsiScreen SetForeground(Rgb c)
     {
         switch (Colors)
         {
@@ -229,7 +231,7 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen SetBackground(Rgb c)
+    public virtual AnsiScreen SetBackground(Rgb c)
     {
         switch (Colors)
         {
@@ -246,7 +248,7 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen SetStyle(CellStyle style)
+    public virtual AnsiScreen SetStyle(CellStyle style)
     {
         if (style.HasFlag(CellStyle.Bold)) _current.Append("\e[1m");
         if (style.HasFlag(CellStyle.Dim)) _current.Append("\e[2m");
@@ -257,11 +259,11 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen Write(string text) { _current.Append(text); return this; }
-    public AnsiScreen Write(ReadOnlySpan<char> text) { _current.Append(text); return this; }
+    public virtual AnsiScreen Write(string text) { _current.Append(text); return this; }
+    public virtual AnsiScreen Write(ReadOnlySpan<char> text) { _current.Append(text); return this; }
 
     /// <summary>Starts an OSC 8 hyperlink (no-op when disabled). Pair with <see cref="EndHyperlink"/>.</summary>
-    public AnsiScreen BeginHyperlink(string url, string? id = null)
+    public virtual AnsiScreen BeginHyperlink(string url, string? id = null)
     {
         if (!Hyperlinks || string.IsNullOrEmpty(url)) return this;
         // Control characters would break the sequence; links never legitimately contain them.
@@ -270,7 +272,7 @@ public sealed class AnsiScreen : IDisposable
         return this;
     }
 
-    public AnsiScreen EndHyperlink()
+    public virtual AnsiScreen EndHyperlink()
     {
         if (!Hyperlinks) return this;
         _current.Append("\e]8;;\e\\");
@@ -312,30 +314,39 @@ public sealed class AnsiScreen : IDisposable
         _stdout.Flush();
     }
 
-    public void Flush()
+    protected void Present(ReadOnlySpan<byte> bytes)
+    {
+        if (_capture || bytes.IsEmpty) return;
+        _stdout.Write(bytes);
+        _stdout.Flush();
+    }
+
+    public virtual void Flush()
     {
         if (_capture)
         {
             // Keep everything for inspection (CaptureBuffer composes it on demand).
             return;
         }
-        var sb = new StringBuilder(64 * 1024);
-        sb.Append("\e[?2026h");           // begin synchronized update (ignored where unsupported)
-        sb.Append(_preamble);
+        var bytes = _output ??= new ArrayBufferWriter<byte>(16 * 1024);
+        bytes.ResetWrittenCount();
+        bytes.Write("\e[?2026h"u8);
+        if (_preamble.Length > 0) Encoding.UTF8.GetBytes(_preamble.ToString(), bytes);
         bool all = _invalidateAll || _lastRows.Count != _rows.Count || _preamble.Length > 0;
+        if (_lastRows.Count > _rows.Count) _lastRows.RemoveRange(_rows.Count, _lastRows.Count - _rows.Count);
         for (int r = 0; r < _rows.Count; r++)
         {
+            if (!all && _rows[r].Equals(_lastRows[r].AsSpan())) continue;
             var row = _rows[r].ToString();
-            if (all || r >= _lastRows.Count || !string.Equals(row, _lastRows[r], StringComparison.Ordinal))
-                sb.Append(row);
+            if (r < _lastRows.Count) _lastRows[r] = row; else _lastRows.Add(row);
+            Encoding.UTF8.GetBytes(row, bytes);
         }
-        sb.Append("\e[0m\e[?2026l");      // end synchronized update
-        var bytes = Encoding.UTF8.GetBytes(sb.ToString());
-        _stdout.Write(bytes, 0, bytes.Length);
-        _stdout.Flush();
-
-        _lastRows.Clear();
-        foreach (var r in _rows) _lastRows.Add(r.ToString());
+        if (bytes.WrittenCount > "\e[?2026h"u8.Length)
+        {
+            bytes.Write("\e[0m\e[?2026l"u8);
+            Present(bytes.WrittenSpan);
+        }
+        if (bytes.Capacity > 4 * 1024 * 1024) _output = null;
         _invalidateAll = false;
         _preamble.Clear();
         foreach (var r in _rows) r.Clear();
@@ -360,7 +371,7 @@ public sealed class AnsiScreen : IDisposable
         // Disable SGR mouse reporting (non-Windows), paste/focus reporting, restore the title, show
         // cursor, leave alt screen, reset.
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            WriteRaw("\e[?1006l\e[?1002l\e[?1000l");
+            WriteRaw("\e[?1003l\e[?1006l\e[?1002l\e[?1000l");
         WriteRaw("\e[?2004l\e[?1004l\e[23;2t\e[0m\e[?25h\e[?1049l");
         RestoreRawModeUnix();
     }

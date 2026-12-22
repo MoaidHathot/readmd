@@ -28,6 +28,9 @@ public sealed record DiagramResult(
     /// <summary>Which backend produced this result (e.g. "d2", "mmdc", "kroki"), for diagnostics.</summary>
     public string? Backend { get; init; }
 
+    /// <summary>Original encoded GIF, only retained by a viewer that requested motion.</summary>
+    public byte[]? AnimatedGif { get; init; }
+
     public static DiagramResult Pending(string key) =>
         new(key, DiagramStatus.Pending, null, null, 0, 0, null);
 

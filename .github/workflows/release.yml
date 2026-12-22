@@ -1,28 +1,53 @@
 name: Release
 
-# Builds self-contained single-file binaries for every supported platform when a version tag is
-# pushed (v1.2.3), packs the .NET tool, renders the Homebrew formula / Scoop manifest / winget
-# manifests with the real SHA-256 hashes, and publishes everything as a GitHub release.
+# NuGet.org trusted publishing: MoaidHathot/readmd, release.yml, environment nuget, readmd*.
+# For a manual retry select the existing version tag as the workflow ref.
 on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing tag to release (e.g. v0.9.0)'
-        required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: readmd-release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  DOTNET_NOLOGO: 1
-  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
 jobs:
-  publish:
-    name: Publish ${{ matrix.rid }}
+  validate:
+    name: Validate release tag and source
+    if: github.repository_id == '1276368343' && github.repository == 'MoaidHathot/readmd' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a commit from main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Require the declared version
+        id: version
+        shell: pwsh
+        run: |
+          $version = ./packaging/release-version.ps1 -Tag $env:GITHUB_REF_NAME
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  binaries:
+    name: Build ${{ matrix.rid }}
+    needs: validate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -33,130 +58,150 @@ jobs:
           - { rid: linux-arm64, os: ubuntu-latest,  archive: tar.gz }
           - { rid: osx-x64,     os: macos-latest,   archive: tar.gz }
           - { rid: osx-arm64,   os: macos-latest,   archive: tar.gz }
+    env:
+      RID: ${{ matrix.rid }}
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-
-      - name: Version from tag
-        id: ver
+      - name: Publish self-contained binary
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Publish (self-contained, single file)
-        shell: bash
+          dotnet publish src/Readmd.Cli/Readmd.Cli.csproj -c Release -r "$RID" --self-contained \
+            -p:WithMasrah=true -p:PackAsTool=false -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true \
+            -o "artifacts/publish/$RID"
+      - name: Check native executable on matching architecture
+        shell: pwsh
         run: |
-          dotnet publish src/Readmd.Cli/Readmd.Cli.csproj -c Release -r ${{ matrix.rid }} --self-contained \
-            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true \
-            -p:DebugType=none -p:Version=${{ steps.ver.outputs.version }} -p:InformationalVersion=${{ steps.ver.outputs.version }} \
-            -o artifacts/publish/${{ matrix.rid }}
-
+          $arch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
+          $exe = Join-Path "artifacts/publish/$env:RID" $(if ($IsWindows) { 'readmd.exe' } else { 'readmd' })
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+          if ($env:RID.EndsWith("-$arch")) {
+            $label = & $exe --version
+            if ($LASTEXITCODE -or $label -cne "readmd $env:VERSION") { throw "Unexpected version: $label" }
+            & $exe --masrah --offline --print --color never README.md > $null
+            if ($LASTEXITCODE) { throw 'Failed to open Markdown' }
+          }
       - name: Archive
         shell: bash
         run: |
-          NAME="readmd-${{ steps.ver.outputs.version }}-${{ matrix.rid }}"
+          set -euo pipefail
+          name="readmd-$VERSION-$RID"
           mkdir -p artifacts/dist
-          cp LICENSE* README.md artifacts/publish/${{ matrix.rid }}/ 2>/dev/null || true
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd artifacts/publish/${{ matrix.rid }} && 7z a -tzip -mx=9 "../../dist/$NAME.zip" . > /dev/null)
+          cp LICENSE README.md "artifacts/publish/$RID/"
+          if [[ '${{ matrix.archive }}' == zip ]]; then
+            (cd "artifacts/publish/$RID" && 7z a -tzip -mx=9 "../../dist/$name.zip" . > /dev/null)
           else
-            tar -C artifacts/publish/${{ matrix.rid }} -czf "artifacts/dist/$NAME.tar.gz" .
+            tar -C "artifacts/publish/$RID" -czf "artifacts/dist/$name.tar.gz" .
           fi
-          ls -la artifacts/dist
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.rid }}
           path: artifacts/dist/*
+          compression-level: 0
+          if-no-files-found: error
 
-  pack:
-    name: Pack .NET tool
+  nuget:
+    name: Publish verified readmd tool (OIDC)
+    needs: [validate, verify, binaries]
+    if: github.repository_id == '1276368343' && github.repository == 'MoaidHathot/readmd' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Version from tag
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Pack
-        run: dotnet pack src/Readmd.Cli/Readmd.Cli.csproj -c Release -p:Version=${{ steps.ver.outputs.version }} -p:InformationalVersion=${{ steps.ver.outputs.version }} -o artifacts/dist
-      - uses: actions/upload-artifact@v4
+      # No checkout, build or execution of repository code with an OIDC permission.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-nupkg
-          path: artifacts/dist/*.nupkg
+          path: packages
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Require exactly the expected archive
+        shell: bash
+        run: |
+          files=(packages/*.nupkg)
+          test "${#files[@]}" = 1
+          test -f "packages/readmd.$VERSION.nupkg"
+      - name: Exchange GitHub OIDC identity with NuGet.org
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER || 'MoaidHathot' }}
+      - name: Push the tested archive
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "packages/readmd.$VERSION.nupkg" --source https://api.nuget.org/v3/index.json --no-symbols --skip-duplicate
+
+  confirm:
+    name: Verify the indexed NuGet package
+    needs: [validate, nuget]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-nupkg
+          path: packages
+      - shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: ./packaging/verify-published.ps1 -Version $env:VERSION -Feed packages
 
   release:
     name: GitHub release
+    needs: [validate, confirm]
     runs-on: ubuntu-latest
-    needs: [publish, pack]
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-
-      - uses: actions/download-artifact@v4
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           merge-multiple: true
           path: artifacts/dist
-
-      - name: Version from tag
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Checksums
+      - name: Render Homebrew, Scoop and winget manifests
+        shell: pwsh
+        run: ./packaging/render.ps1 -Version $env:VERSION -DistDir artifacts/dist -OutDir artifacts/dist/manifests
+      - name: Create release with checksums
         shell: bash
         working-directory: artifacts/dist
-        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-
-      - name: Render Homebrew / Scoop / winget manifests
-        shell: pwsh
-        run: ./packaging/render.ps1 -Version '${{ steps.ver.outputs.version }}' -DistDir artifacts/dist -OutDir artifacts/dist/manifests
-
-      - name: Release notes
-        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          {
-            echo "## readmd ${{ steps.ver.outputs.version }}"
-            echo
-            echo "Install with the .NET SDK: \`dnx readmd README.md\` or \`dotnet tool install -g readmd\`."
-            echo "Standalone binaries below need no .NET runtime; unpack and run \`readmd\`."
-            echo
-            echo "- **Scoop:** \`scoop install https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/readmd.json\`"
-            echo "- **Homebrew:** \`brew install --formula https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/readmd.rb\`"
-            echo "- **winget:** manifests under \`winget/\` (submit to microsoft/winget-pkgs, or \`winget install --manifest winget/\`)"
-            echo
-            echo "SHA-256 checksums are in \`SHA256SUMS.txt\`."
-          } > artifacts/notes.md
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          mv manifests/{readmd.rb,readmd.json,winget.zip} .
+          files=(readmd-*.zip readmd-*.tar.gz readmd.*.nupkg readmd.rb readmd.json winget.zip)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat > ../notes.md <<EOF
+          Install: \`dotnet tool install -g readmd --version $VERSION\` or \`dnx readmd@$VERSION -- --masrah README.md\`.
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: readmd ${{ steps.ver.outputs.version }}
-          body_path: artifacts/notes.md
-          files: |
-            artifacts/dist/*.zip
-            artifacts/dist/*.tar.gz
-            artifacts/dist/*.nupkg
-            artifacts/dist/SHA256SUMS.txt
-            artifacts/dist/manifests/readmd.rb
-            artifacts/dist/manifests/readmd.json
-            artifacts/dist/manifests/winget.zip
+          **Masrah reader**: use \`--masrah\` for responsive galleries, pointer zoom, source preview (V) and local editing (i). On Windows use Ctrl+V or F6 for a clipboard image. F7 inserts an image file.
+
+          Download the standalone binary for your OS and architecture below, or use [Scoop](https://github.com/$GH_REPO/releases/download/$tag/readmd.json), [Homebrew](https://github.com/$GH_REPO/releases/download/$tag/readmd.rb) or the attached winget manifests. See [NuGet](https://www.nuget.org/packages/readmd/$VERSION) and the [reader guide](https://github.com/$GH_REPO/blob/$tag/README.md#experimental-masrah-reader).
+          EOF
+          args=(--verify-tag --title "readmd $VERSION" --notes-file ../notes.md)
+          if [[ "$VERSION" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$tag" "${args[@]}" "${files[@]}" SHA256SUMS.txt

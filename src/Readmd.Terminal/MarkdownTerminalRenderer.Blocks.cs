@@ -23,51 +23,59 @@ public sealed partial class MarkdownTerminalRenderer
         var current = NewLine(indent, headingId, sourceLine, gutterColor, gutter, lineBackground);
         int used = 0;
 
-        void Flush()
+        void Flush(string? join = "")
         {
             _lines.Add(current);
             current = NewLine(indent, null, sourceLine, gutterColor, repeatGutter ? gutter : null, lineBackground);
+            current.JoinBefore = join;
+            if (join != null) current.ContinuationPrefix = current.VisibleLength;
             used = 0;
         }
 
         foreach (var span in spans)
         {
-            if (span.Text == "\n")
+            // Measure words, retaining one substring per run/row rather than two spans per word.
+            string text = span.Text;
+            int start = 0;
+            void Commit(int end)
             {
-                Flush();
-                continue;
+                if (end > start) current.Spans.Add(start == 0 && end == text.Length ? span : span with { Text = text[start..end] });
+                start = end;
             }
-
-            // Split span into words but keep spaces.
-            foreach (var token in Tokenize(span.Text))
+            for (int i = 0; i < text.Length;)
             {
-                if (token == "\n") { Flush(); continue; }
-                int tokenLen = TextWidth.Of(token);
+                int at = i++;
+                if (text[at] == '\n') { Commit(at); start = i; Flush(null); continue; }
+                bool space = char.IsWhiteSpace(text[at]);
+                while (i < text.Length && text[i] != '\n' && char.IsWhiteSpace(text[i]) == space) i++;
+                var token = text.AsSpan(at, i - at);
+                int tokenLen = token.IndexOfAnyExceptInRange(' ', '~') < 0 ? token.Length : TextWidth.Of(token.ToString());
 
                 // A single token longer than the whole line (e.g. a long URL or path) would otherwise
                 // be clipped at the screen edge. Hard-break it across lines at grapheme boundaries.
-                if (tokenLen > max && token.Trim().Length > 0)
+                if (tokenLen > max && !space)
                 {
+                    Commit(at);
                     if (used > 0) Flush();
-                    foreach (var g in TextWidth.Graphemes(token))
+                    foreach (var g in TextWidth.Graphemes(token.ToString()))
                     {
                         int gw = TextWidth.ElementWidth(g);
-                        if (used + gw > max && used > 0) Flush();
-                        current.Spans.Add(span with { Text = g });
+                        if (used + gw > max && used > 0) { Commit(at); Flush(); }
                         used += gw;
+                        at += g.Length;
                     }
                     continue;
                 }
 
                 if (used + tokenLen > max && used > 0)
                 {
-                    Flush();
-                    if (token.Trim().Length == 0) continue; // don't carry leading space to new line
+                    Commit(at);
+                    Flush(space ? token.ToString() : "");
                 }
-                if (used == 0 && token.Trim().Length == 0) continue; // skip leading spaces
-                current.Spans.Add(span with { Text = token });
+                if (used == 0 && space) { start = i; continue; }
                 used += tokenLen;
             }
+            Commit(text.Length);
         }
 
         _lines.Add(current);
@@ -90,19 +98,6 @@ public sealed partial class MarkdownTerminalRenderer
             }
         }
         return line;
-    }
-
-    private static IEnumerable<string> Tokenize(string text)
-    {
-        int i = 0;
-        while (i < text.Length)
-        {
-            if (text[i] == '\n') { yield return "\n"; i++; continue; }
-            int start = i;
-            bool space = char.IsWhiteSpace(text[i]);
-            while (i < text.Length && text[i] != '\n' && char.IsWhiteSpace(text[i]) == space) i++;
-            yield return text.Substring(start, i - start);
-        }
     }
 
     // ---------------- lists ----------------
@@ -312,6 +307,7 @@ public sealed partial class MarkdownTerminalRenderer
 
         foreach (var note in notes)
         {
+            if (ReaderStyle) RegisterAnchor($"fn-{note.Order}", _lines.Count);
             string num = note.Order + ". ";
             bool first = true;
             foreach (var child in note)
@@ -385,7 +381,7 @@ public sealed partial class MarkdownTerminalRenderer
         EnsureBlankBefore();
         var code = ExpandTabs(fenced.Lines.ToString().TrimEnd('\n'));
         var opts = CodeBlockOptions.Parse(fenced.Arguments, fenced.TryGetAttributes());
-        EmitHighlightedOrDeferred(code, language, indent, opts);
+        EmitHighlightedOrDeferred(code, language, indent, opts, fenced.Line + 1);
         AddBlank();
     }
 
@@ -456,7 +452,7 @@ public sealed partial class MarkdownTerminalRenderer
     /// <see cref="PendingHighlights"/>; the viewer restyles the lines in place once the background
     /// highlighter finishes. Synchronous callers (print/export) get the final colours directly.
     /// </summary>
-    private void EmitHighlightedOrDeferred(string code, string language, int indent, CodeBlockOptions? options = null)
+    private void EmitHighlightedOrDeferred(string code, string language, int indent, CodeBlockOptions? options = null, int sourceLine = 0)
     {
         options ??= CodeBlockOptions.None;
         int blockId = ++_blockCounter;
@@ -466,11 +462,11 @@ public sealed partial class MarkdownTerminalRenderer
         else if (DeferHighlighting && CodeHighlighter.HasGrammar(language))
         {
             spans = CodeHighlighter.Plain(code, Theme);
-            _pendingHighlights.Add(new PendingHighlight(blockId, code, language, indent, options));
+            _pendingHighlights.Add(new PendingHighlight(blockId, code, language, indent, options) { ReaderStyle = ReaderStyle });
         }
         else spans = CodeHighlighter.Highlight(code, language, Theme);
-        EmitCodeBlock(spans, indent, language, blockId, options);
-        RegisterBlock(blockId, BlockKind.Code, 0, text: code, language: language);
+        EmitCodeBlock(spans, indent, language, blockId, options, sourceLine);
+        RegisterBlock(blockId, BlockKind.Code, sourceLine, text: code, language: language);
     }
 
     /// <summary>Lays out <paramref name="code"/> as a framed, highlighted code block and returns its lines
@@ -495,7 +491,10 @@ public sealed partial class MarkdownTerminalRenderer
     public bool LineNumbers { get; init; } = true;
 
     /// <summary>A code block emitted in plain colour that still needs syntax highlighting.</summary>
-    public sealed record PendingHighlight(int BlockId, string Code, string Language, int Indent, CodeBlockOptions Options);
+    public sealed record PendingHighlight(int BlockId, string Code, string Language, int Indent, CodeBlockOptions Options)
+    {
+        public bool ReaderStyle { get; init; }
+    }
 
     private readonly List<PendingHighlight> _pendingHighlights = [];
     public IReadOnlyList<PendingHighlight> PendingHighlights => _pendingHighlights;
@@ -509,7 +508,7 @@ public sealed partial class MarkdownTerminalRenderer
     public static void ApplyHighlight(IReadOnlyList<DisplayLine> blockLines, PendingHighlight pending,
         List<List<StyledSpan>> highlighted, TerminalTheme theme, int width, bool lineNumbers = true)
     {
-        var scratch = new MarkdownTerminalRenderer(theme, width) { LineNumbers = lineNumbers };
+        var scratch = new MarkdownTerminalRenderer(theme, width) { LineNumbers = lineNumbers, ReaderStyle = pending.ReaderStyle };
         scratch.EmitCodeBlock(highlighted, pending.Indent, pending.Language, pending.BlockId, pending.Options);
         if (scratch._lines.Count != blockLines.Count) return;   // layout mismatch: leave plain
         for (int i = 0; i < blockLines.Count; i++)
@@ -558,7 +557,7 @@ public sealed partial class MarkdownTerminalRenderer
     /// with line numbers in a left gutter separated by a vertical rule, and top/bottom borders.
     /// No heavy background fill — the structure (numbers + grid) is what sets it apart from prose.
     /// </summary>
-    private void EmitCodeBlock(List<List<StyledSpan>> codeLines, int indent, string language, int blockId = 0, CodeBlockOptions? options = null)
+    private void EmitCodeBlock(List<List<StyledSpan>> codeLines, int indent, string language, int blockId = 0, CodeBlockOptions? options = null, int sourceLine = 0)
     {
         options ??= CodeBlockOptions.None;
         var rule = Theme.CodeBorder;          // border / gutter color
@@ -576,11 +575,29 @@ public sealed partial class MarkdownTerminalRenderer
         var highlightBg = Theme.IsDark ? Theme.Background.Lighten(0.12) : Theme.Background.Darken(0.08);
 
         // Top border:  ───────┬────────────────
-        EmitGridBorder(pad, numWidth, frameWidth, Glyphs.FrameTop, rule);
+        if (!ReaderStyle) EmitGridBorder(pad, numWidth, frameWidth, Glyphs.FrameTop, rule);
 
         // Header:      <lang> · title  │
         var langLabel = language.Split([' ', '\t', '{'], 2)[0].ToLowerInvariant();
-        if (!string.IsNullOrEmpty(langLabel) || options.Title is not null)
+        if (ReaderStyle)
+        {
+            var header = new DisplayLine { LineBackground = Theme.BackgroundElevated, SourceLine = sourceLine };
+            string name = string.IsNullOrEmpty(langLabel) ? "text" : langLabel;
+            if (!string.IsNullOrEmpty(options.Title)) name += Glyphs.Dot + options.Title;
+            int actionWidth = frameWidth >= 32 ? 15 : 7;
+            string label = TextWidth.TrimToWidth(name, Math.Max(1, frameWidth - actionWidth - 3));
+            header.Spans.Add(new(pad + "  " + label, Theme.Heading, CellStyle.Bold));
+            header.Spans.Add(new(new string(' ', Math.Max(0, frameWidth - actionWidth - 2 - TextWidth.Of(label)))));
+            if (actionWidth == 15)
+            {
+                header.ExpandColumn = indent + frameWidth - 15;
+                header.Spans.Add(new(" Expand ", Theme.Muted.Mix(Theme.Text, .55)));
+            }
+            header.CopyColumn = indent + frameWidth - 7;
+            header.Spans.Add(new(" Copy  ", Theme.Link));
+            _lines.Add(header);
+        }
+        else if (!string.IsNullOrEmpty(langLabel) || options.Title is not null)
         {
             var header = new DisplayLine();
             if (pad.Length > 0) header.Spans.Add(new StyledSpan(pad));
@@ -610,6 +627,13 @@ public sealed partial class MarkdownTerminalRenderer
             for (int w = 0; w < wrapped.Count; w++)
             {
                 var line = new DisplayLine();
+                if (ReaderStyle)
+                {
+                    if (sourceLine > 0) line.SourceLine = sourceLine + n;
+                    var first = spans.FirstOrDefault()?.Text.FirstOrDefault();
+                    line.LineBackground = highlighted ? highlightBg : langLabel == "diff" && first is '+' or '-'
+                        ? Theme.CodeBackground.Mix(first == '+' ? Rgb.FromHex("#238636") : Rgb.FromHex("#da3633"), .24) : Theme.CodeBackground;
+                }
                 if (pad.Length > 0) line.Spans.Add(new StyledSpan(pad));
                 // Line number on the first row, a continuation arrow on wrapped rows. The gutter is
                 // exactly (numWidth + 1) wide so the '│' lines up with the ┬/┼/┴ junctions.
@@ -618,12 +642,17 @@ public sealed partial class MarkdownTerminalRenderer
                     : (w == 0 ? " " : Glyphs.Continuation);
                 line.Spans.Add(new StyledSpan(gutterText, w == 0 ? (highlighted ? Theme.Accent : numColor) : rule, highlighted && w == 0 ? CellStyle.Bold : CellStyle.None));
                 line.Spans.Add(new StyledSpan(Glyphs.FrameV + " ", rule));
+                if (w > 0) { line.JoinBefore = ""; line.ContinuationPrefix = line.VisibleLength; }
                 if (highlighted)
                 {
                     // Emphasized line: tint its content cells (the `{1,3-5}` / hl_lines convention).
                     foreach (var s in wrapped[w]) line.Spans.Add(s with { Background = highlightBg });
                     int used = wrapped[w].Sum(s => TextWidth.Of(s.Text));
-                    if (used < interior) line.Spans.Add(new StyledSpan(new string(' ', interior - used), null, CellStyle.None, null, highlightBg));
+                    if (used < interior)
+                    {
+                        line.TrailingDecoration = interior - used;
+                        line.Spans.Add(new StyledSpan(new string(' ', interior - used), null, CellStyle.None, null, highlightBg));
+                    }
                 }
                 else line.Spans.AddRange(wrapped[w]);
                 _lines.Add(line);
@@ -632,7 +661,7 @@ public sealed partial class MarkdownTerminalRenderer
         }
 
         // Bottom border:  ───────┴────────────────
-        EmitGridBorder(pad, numWidth, frameWidth, Glyphs.FrameBottom, rule);
+        if (!ReaderStyle) EmitGridBorder(pad, numWidth, frameWidth, Glyphs.FrameBottom, rule);
 
         // Tag every row of the block so a background highlighter can restyle it in place.
         if (blockId != 0)
@@ -641,7 +670,7 @@ public sealed partial class MarkdownTerminalRenderer
 
     /// <summary>Wraps a code line's styled spans to <paramref name="width"/> display columns at
     /// grapheme boundaries (code has no word breaks), preserving each span's style/color.</summary>
-    private static List<List<StyledSpan>> WrapCodeSpans(List<StyledSpan> spans, int width)
+    internal static List<List<StyledSpan>> WrapCodeSpans(List<StyledSpan> spans, int width)
     {
         var rows = new List<List<StyledSpan>>();
         var current = new List<StyledSpan>();
@@ -669,7 +698,7 @@ public sealed partial class MarkdownTerminalRenderer
             }
             FlushSegment();
         }
-        if (current.Count > 0) rows.Add(current);
+        if (current.Count > 0 || rows.Count == 0) rows.Add(current);
         return rows;
     }
 
@@ -765,6 +794,7 @@ public sealed partial class MarkdownTerminalRenderer
     private void EmitMathBlock(string latex, int indent)
     {
         EnsureBlankBefore();
+        int start = _lines.Count;
         var rows = MathRenderer.ToUnicodeBlock(latex);
         // Center the block as a whole on its widest row.
         int blockWidth = rows.Count == 0 ? 0 : rows.Max(TextWidth.Of);
@@ -775,6 +805,19 @@ public sealed partial class MarkdownTerminalRenderer
             line.Spans.Add(new StyledSpan(new string(' ', blockPad)));
             line.Spans.Add(new StyledSpan(raw, Theme.Heading));
             _lines.Add(line);
+        }
+        if (RichMedia && _lines.Count > start)
+        {
+            int height = Math.Max(3, _lines.Count - start + 1);
+            _lines[start].Formula = latex;
+            _lines[start].FormulaRows = height;
+            while (_lines.Count < start + height)
+            {
+                var space = new DisplayLine();
+                space.Spans.Add(new(" "));
+                _lines.Add(space);
+            }
+            TagBlock(start, BlockKind.Math, 0, text: latex);
         }
         AddBlank();
     }
@@ -817,28 +860,23 @@ public sealed partial class MarkdownTerminalRenderer
         EnsureBlankBefore();
         var key = ImageKey(url);
         var caption = string.IsNullOrWhiteSpace(altText) ? "image" : altText;
-        var anchor = NewLine(indent, null, 0, gutterColor, gutter);
+        int first = _lines.Count;
+        int? id = string.IsNullOrEmpty(linkUrl) ? null : RegisterLink(linkUrl);
+        var spans = new List<StyledSpan>
+        {
+            new(Glyphs.Image, Theme.Accent, LinkId: id),
+            new(caption, id.HasValue ? Theme.Link : Theme.Muted, id.HasValue ? CellStyle.Underline : CellStyle.Italic, id)
+        };
+        if (id.HasValue) AppendLinkMarker(spans, id.Value);
+        EmitWrapped(spans, indent, gutterColor: gutterColor, gutter: gutter, repeatGutter: false);
+        // Place pixels below the last line of the caption. Keep every wrapped fragment
+        // addressable as the same block, including links and the first-line list marker.
+        var anchor = _lines[^1];
         anchor.DiagramKey = key;
         anchor.DiagramIndent = indent;
-
-        if (!string.IsNullOrEmpty(linkUrl))
-        {
-            // Clickable image: caption is a link, and the reserved image rows are tagged with the
-            // same link id so clicking anywhere on the image follows it.
-            var id = RegisterLink(linkUrl);
-            anchor.ImageLinkId = id;
-            anchor.Spans.Add(new StyledSpan(Glyphs.Image, Theme.Accent, LinkId: id));
-            anchor.Spans.Add(new StyledSpan(caption, Theme.Link, CellStyle.Underline, id));
-            AppendLinkMarker(anchor.Spans, id);
-        }
-        else
-        {
-            anchor.Spans.Add(new StyledSpan(Glyphs.Image, Theme.Accent));
-            anchor.Spans.Add(new StyledSpan(caption, Theme.Muted, CellStyle.Italic));
-        }
-        _lines.Add(anchor);
+        anchor.ImageLinkId = id;
         _pendingImages[key] = url;
-        TagBlock(_lines.Count - 1, BlockKind.Image, 0, text: url, diagramKey: key);
+        TagBlock(first, BlockKind.Image, 0, text: url, diagramKey: key);
         AddBlank();
     }
 
@@ -855,6 +893,17 @@ public sealed partial class MarkdownTerminalRenderer
     internal void EmitImageGroupAnchor(IReadOnlyList<(string Url, string Alt, string? LinkUrl)> images, int indent = 0, Rgb? gutterColor = null, string? gutter = null)
     {
         EnsureBlankBefore();
+#if MASRAH
+        if (RichMedia)
+        {
+            int start = _lines.Count;
+            var badges = images.Select(img => new List<StyledSpan> { new(img.Alt, LinkId: img.LinkUrl is null ? null : RegisterLink(img.LinkUrl)) { ImageSource = img.Url } }).ToList();
+            EmitReaderTable([badges], [false], [], indent, badges: true);
+            TagBlock(start, BlockKind.Image, 0, text: string.Join("\n", images.Select(img => img.Url)));
+            AddBlank();
+            return;
+        }
+#endif
         var urls = images.Select(i => i.Url).ToList();
         var groupKey = "imgrp-" + Hashing.Sha256Hex(string.Join("|", urls))[..16];
 

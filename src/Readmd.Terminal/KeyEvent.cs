@@ -29,6 +29,7 @@ public enum KeyKind
     MouseDragEnd,       // left-button released — finish a drag selection
     MouseRightClick,    // right-button press at (MouseRow, MouseCol)
     MouseMiddleClick,   // middle-button press at (MouseRow, MouseCol)
+    MouseMove,          // optional pointer tracking, no buttons pressed
 }
 
 /// <summary>
@@ -52,4 +53,6 @@ public sealed record KeyEvent(
 {
     /// <summary>True when no Ctrl/Alt modifier is held (Shift is implied by the character for letters).</summary>
     public bool Plain => !Ctrl && !Alt;
+    /// <summary>One detent in SGR. Windows precision wheels can report partial detents.</summary>
+    public double WheelSteps { get; init; } = 1;
 }

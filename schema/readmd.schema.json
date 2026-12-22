@@ -26,7 +26,11 @@
     "krokiUrl": { "type": "string", "format": "uri", "description": "Kroki server used for diagram kinds without a local tool (default https://kroki.io). Self-host for privacy: the diagram text is sent to this server.", "default": "https://kroki.io" },
     "krokiFallback": { "type": "boolean", "description": "Use Kroki when a local diagram tool is missing. false = local tools only.", "default": true },
     "graphics": { "type": "string", "enum": ["auto", "sixel", "kitty", "iterm2", "half-block", "none"], "description": "Inline image protocol. auto detects from the terminal; none shows diagram source / box art instead.", "default": "auto" },
-    "maxWidth": { "type": "integer", "minimum": 0, "description": "Maximum reading width in columns; content is centred when the terminal is wider. 0 = full width. Also the wrap width for --print.", "default": 0 },
+    "maxWidth": {
+      "oneOf": [ { "const": 0 }, { "type": "integer", "minimum": 20 }, { "type": "string", "pattern": "^(auto|full|0|([1-9][0-9]?|100)%|[2-9][0-9]|[1-9][0-9]{2,})$" } ],
+      "description": "Reading width after side panes: auto margins, full (0), percentage or maximum columns. Also the wrap width for --print.", "default": "auto"
+    },
+    "maxImageRows": { "type": "integer", "minimum": 0, "maximum": 128, "default": 0, "description": "Inline image height in rows; 0 adapts to the viewport." },
     "lineNumbers": { "type": "boolean", "description": "Show line numbers in code blocks (per-fence: nonums / showLineNumbers).", "default": true },
     "tabSize": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Tab stop used when expanding tabs inside code blocks.", "default": 4 },
     "smartPunctuation": { "type": "boolean", "description": "Typographic replacements: smart quotes, dashes and ellipses.", "default": false },
@@ -53,7 +57,7 @@
           "quit", "scrollDown", "scrollUp", "halfPageDown", "halfPageUp", "pageDown", "pageUp", "goTop", "goBottom",
           "search", "searchNext", "searchPrev", "clearSearch", "toc", "tocSidebar", "back", "forward",
           "followLink", "linkHints", "nextLink", "prevLink", "copyLinkUrl", "openInBrowser", "viewImage", "toggleSelectionMode", "rerender",
-          "toggleTheme", "toggleBackground", "help", "nextHeading", "prevHeading", "nextBlock", "prevBlock", "nextCode", "prevCode", "nextImage", "prevImage",
+          "toggleTheme", "toggleBackground", "toggleWidth", "help", "nextHeading", "prevHeading", "nextBlock", "prevBlock", "nextCode", "prevCode", "nextImage", "prevImage",
           "yank", "yankAll", "foldToggle", "foldClose", "foldOpen", "foldAll", "unfoldAll", "toggleDiagramSource", "command", "export",
           "quickOpen", "projectSearch", "zoomIn", "zoomOut", "zoomReset", "nextFile", "prevFile", "bookmark", "goBookmark", "toggleWatch", "followTail", "slides"
         ]

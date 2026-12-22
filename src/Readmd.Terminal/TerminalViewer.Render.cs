@@ -12,14 +12,15 @@ public sealed partial class TerminalViewer
     // ---------------- main loop ----------------
     private void RenderLoop()
     {
-        // Guaranteed escape hatch: Ctrl+C always quits cleanly (the screen is restored in
-        // RunAsync's finally). We keep ENABLE_PROCESSED_INPUT on so this still fires.
+        // The owner thread handles Ctrl+C too: editing may require an unsaved-changes prompt.
+        int interrupted = 0;
         ConsoleCancelEventHandler onCancel = (_, e) =>
         {
             e.Cancel = true;     // don't hard-kill; let the loop exit and restore the screen
-            _running = false;
+            Interlocked.Exchange(ref interrupted, 1);
         };
         Console.CancelKeyPress += onCancel;
+        _screen.OwnerHandlesCancel = true;
 
         // Note: we deliberately do NOT synchronously query the terminal for its pixel size here.
         // That reply (CSI 4;h;w t) ends in 't' and, if not perfectly drained, could leak in as a
@@ -29,14 +30,16 @@ public sealed partial class TerminalViewer
         // Read keys on a dedicated background thread via the platform key reader (ReadConsoleInput
         // on Windows, Console.ReadKey elsewhere) and hand them to the loop through a queue. This is
         // the reliable path on Windows Terminal and can't go deaf to 'q'.
-        var keyQueue = new System.Collections.Concurrent.ConcurrentQueue<KeyEvent>();
+        var keyQueue = new System.Collections.Concurrent.BlockingCollection<KeyEvent>();
+        var batch = new List<KeyEvent>(128);
+        KeyReader.ResetGeometry();
         Thread? reader = null;
         if (!Console.IsInputRedirected)
         {
             reader = new Thread(() =>
             {
                 foreach (var ev in KeyReader.Read(() => _running))
-                    keyQueue.Enqueue(ev);
+                    keyQueue.Add(ev);
             })
             {
                 IsBackground = true,
@@ -50,6 +53,14 @@ public sealed partial class TerminalViewer
         // leak as keystrokes); we read them back on the next ticks and refine graphics/theme choices.
         if (!Console.IsInputRedirected)
             TerminalProbe.Start(_screen);
+#if MASRAH
+        if (!Console.IsInputRedirected && _screen is MasrahScreen && !_screen.TmuxPassthrough && !Glyphs.Ascii)
+        {
+            KeyReader.ReportReceived += ReceivePosition;
+            _screen.WriteControlNow(Masrah.TextSizingProbe.Query);
+            _screen.InvalidateAll();
+        }
+#endif
         _screen.SetTitle(string.IsNullOrWhiteSpace(_title) ? Path.GetFileName(_currentPath) + " — readmd" : _title + " — readmd");
 
         // Resize notifications: SIGWINCH on Unix (the Windows reader surfaces WINDOW_BUFFER_SIZE_EVENT
@@ -62,12 +73,18 @@ public sealed partial class TerminalViewer
 
         try
         {
-            RefreshCellSize();
-            bool pixelApplied = _windowPixelWidth > 0;
             var probeDeadline = DateTime.UtcNow.AddSeconds(2);
             DateTime? resizeAt = null;
             while (_running)
             {
+                if (Interlocked.Exchange(ref interrupted, 0) != 0)
+                {
+#if MASRAH
+                    if (_editor != null) EditorKey(new(KeyKind.Char, 'c', Ctrl: true));
+                    else
+#endif
+                        break;
+                }
                 // Console size is a syscall; sample it once per tick. Reflow only once the size has
                 // been stable for a moment (drag-resizing fires dozens of changes per second).
                 if (_screen.RefreshSize() || _resizePending)
@@ -80,54 +97,84 @@ public sealed partial class TerminalViewer
                 {
                     resizeAt = null;
                     _screen.RefreshSize();
-                    RefreshCellSize();
+                    // A window resize changes the physical window too. Keep the last reliable
+                    // cell pitch until a fresh report for the new grid arrives.
+                    KeyReader.ResetGeometry();
+                    _screen.WriteControlNow("\e[14t\e[16t");
+                    probeDeadline = DateTime.UtcNow.AddSeconds(2);
                     ReflowForResize();
                 }
 
                 // Probe replies arrive shortly after startup; apply them as they land.
                 if (DateTime.UtcNow < probeDeadline)
                 {
-                    if (!pixelApplied && (KeyReader.WindowPixelSize is not null || KeyReader.CellPixelSize is not null)) { RefreshCellSize(); pixelApplied = _windowPixelWidth > 0 || KeyReader.CellPixelSize is not null; }
+                    if (resizeAt == null) RefreshCellSize();
                     ApplyProbeResults();
                 }
 
-                if (_dirty || _forceRepaintNextFrame)
+#if MASRAH
+                RefreshDraft();
+                if (Environment.TickCount64 >= _nextAnimation) _dirty = true;
+#endif
+                if (_focusSettleAt != 0 && Environment.TickCount64 >= _focusSettleAt)
+                {
+                    _focusSettleAt = 0;
+                    _dirty = true;
+                }
+                if (resizeAt == null && (_dirty || _forceRepaintNextFrame))
                 {
                     _forceRepaintNextFrame = false;
-                    Draw();
                     _dirty = false;
+                    Draw();
                 }
 
-                bool handledAny = false;
-                while (keyQueue.TryDequeue(out var key))
+                if (keyQueue.TryTake(out var key, 16))
                 {
-                    HandleKeyEvent(key);
-                    handledAny = true;
-                    if (!_running) break;
-                }
-
-                if (!handledAny)
-                {
-                    Thread.Sleep(16);
-                    TickPendingChord();
-                    TickSlides();
-                    if (_statusMessage is not null && DateTime.UtcNow > _statusUntil)
+                    // Wake immediately for input and coalesce a bounded wheel/key burst into
+                    // one composition. A continuously busy producer cannot starve the painter.
+                    batch.Clear();
+                    batch.Add(key);
+                    while (batch.Count < 128 && keyQueue.TryTake(out key)) batch.Add(key);
+                    for (int i = 0; _running && i < batch.Count; i++)
                     {
-                        _statusMessage = null;
-                        _dirty = true;
+                        key = batch[i];
+                        // Reflow an illustrated page only once for a burst at the same
+                        // pointer. Don't merge changes of direction, position, or mode.
+                        if (key.Ctrl && key.Kind is KeyKind.MouseScrollUp or KeyKind.MouseScrollDown && !_commandMode && !_tocMode && !_helpMode && !_paletteMode && _expanded == null)
+                        {
+                            double steps = key.WheelSteps;
+                            while (i + 1 < batch.Count && batch[i + 1] == key) { steps += key.WheelSteps; i++; }
+                            if (steps != key.WheelSteps) key = key with { WheelSteps = steps };
+                        }
+                        lock (_stateLock) HandleKeyEvent(key);
                     }
+                }
+                TickPendingChord();
+                TickSlides();
+                if (_statusMessage is not null && DateTime.UtcNow > _statusUntil)
+                {
+                    _statusMessage = null;
+                    _dirty = true;
                 }
             }
         }
         finally
         {
+            if (_terminalMouse) SetTerminalMouse(false);
+            _running = false;
+            _screen.OwnerHandlesCancel = false;
             winch?.Dispose();
+#if MASRAH
+            KeyReader.ReportReceived -= ReceivePosition;
+#endif
             Console.CancelKeyPress -= onCancel;
         }
     }
 
     private volatile bool _resizePending;
     private bool _probeGraphicsApplied, _probeThemeApplied;
+    private Rgb? _terminalPaper;
+    private Rgb ImagePaper => !_solidBackground && _terminalPaper is { } paper ? paper : _theme.Background;
 
     /// <summary>
     /// Applies what the terminal told us: a better graphics protocol than the heuristic guess, and
@@ -135,7 +182,7 @@ public sealed partial class TerminalViewer
     /// </summary>
     private void ApplyProbeResults()
     {
-        if (!_probeGraphicsApplied && _options.GraphicsAuto && (TerminalProbe.Kitty is not null || TerminalProbe.Sixel is not null))
+        if (!_graphicsAutoDisabled && !_probeGraphicsApplied && _options.GraphicsAuto && (TerminalProbe.Kitty is not null || TerminalProbe.Sixel is not null))
         {
             var refined = TerminalProbe.Refine(_graphicsMode);
             // Only decide once both answers (or the definitive kitty OK) are in, to avoid flip-flops.
@@ -159,6 +206,12 @@ public sealed partial class TerminalViewer
         if (!_probeThemeApplied && TerminalProbe.Background is { } bg)
         {
             _probeThemeApplied = true;
+            lock (_stateLock)
+            {
+                var old = ImagePaper;
+                _terminalPaper = bg;
+                if (old != ImagePaper) { ClearDiagramCaches(); _dirty = true; }
+            }
             if (_options.ThemeAuto && _options.Theme is null)
             {
                 bool dark = bg.Luma < 128;
@@ -180,39 +233,14 @@ public sealed partial class TerminalViewer
     }
 
     /// <summary>
-    /// Recomputes the per-cell pixel size from the terminal's window pixel size divided by the
-    /// current rows/cols. Because the window pixel size is constant across font zoom (Ctrl +/-),
-    /// this picks up zoom automatically (the grid changes). When the cell size changes, diagram
-    /// bitmaps/reservations are recomputed and the screen is hard-cleared so images don't overlap.
+    /// Prefer a direct cell-size report; use only fresh window pixel dimensions as a fallback.
     /// </summary>
     private void RefreshCellSize()
     {
-        // Prefer the terminal-reported pixel size (captured by the input reader from a CSI 14t
-        // reply); it stays constant across font zoom, so dividing by the live grid tracks zoom.
-        if (KeyReader.WindowPixelSize is { } wp)
-        {
-            _windowPixelWidth = wp.WidthPx;
-            _windowPixelHeight = wp.HeightPx;
-        }
-
-        int cols = _screen.Width, rows = _screen.Height;
-        int cw, ch;
-        if (_windowPixelWidth > 0 && _windowPixelHeight > 0 && cols > 0 && rows > 0)
-        {
-            cw = Math.Max(1, _windowPixelWidth / cols);
-            ch = Math.Max(1, _windowPixelHeight / rows);
-        }
-        else if (KeyReader.CellPixelSize is { } cell)
-        {
-            // CSI 16t gives the cell size directly (terminals that don't answer CSI 14t often do).
-            cw = Math.Max(1, cell.WidthPx);
-            ch = Math.Max(1, cell.HeightPx);
-        }
-        else
-        {
-            cw = 10; ch = 20; // estimate (no reply)
-        }
-
+        if (KeyReader.Geometry(_screen.Width, _screen.Height) is not { } size) return;
+        var (cw, ch) = size;
+        var pitch = KeyReader.PixelPitch(_screen.Width, _screen.Height, cw, ch);
+        if (_measuredPitch != pitch) { _measuredPitch = pitch; if (_focusMode) _dirty = true; }
         if (cw == _cellWidthPx && ch == _cellHeightPx) return;
 
         lock (_stateLock)
@@ -221,9 +249,14 @@ public sealed partial class TerminalViewer
             _cellHeightPx = ch;
             ClearDiagramCaches();
             _forceHardClear = true;
+            if (_options.UseMasrah && _pendingImages.Count > 0 && _measured.Aspect != CurrentMetrics.Aspect)
+            {
+                Relayout();
+                return;
+            }
             // Re-reserve rows for all ready diagrams at the new cell size.
             foreach (var (key, result) in _diagramResults)
-                if (result.Status == DiagramStatus.Ready)
+                if (_graphicsMode != GraphicsMode.None && result.Status == DiagramStatus.Ready)
                     ReserveDiagramRows(key, result);
             _dirty = true;
         }
@@ -233,14 +266,22 @@ public sealed partial class TerminalViewer
     {
         lock (_stateLock)
         {
-            // Width changed: scaled diagram bitmaps and their crops are no longer valid.
-            ClearDiagramCaches();
+            // Moving the same fixed-width page within a wider window does not affect its
+            // text, highlights, measurements or raster sizes. Keep those objects alive.
+            var next = CurrentMetrics;
+            bool media = _graphicsMode != GraphicsMode.None && (_pendingImages.Count + _pendingImageGroups.Count + _pendingDiagrams.Count > 0);
+            if (!_slideMode && next.Width == _measured.Width && (!media || next == _measured))
+            {
+                _scroll = Math.Clamp(_scroll, 0, Math.Max(0, _lines.Count - ViewportHeight));
+                _dirty = true;
+                return;
+            }
+            // Masrah's bounded raster cache uses pixel dimensions as identity. Reuse previous
+            // widths when toggling panes, and do not restart a running animation on reflow.
+            if (!_options.UseMasrah) ClearDiagramCaches();
             _forceHardClear = true;
-            // Re-render lines at the new width from the in-memory source (no disk read), keeping
-            // reservations for every already-rendered diagram/image.
             Relayout();
         }
-        if (_searchQuery.Length > 0) RecomputeSearch(jumpToFirst: false);
     }
 
     // ---------------- drawing ----------------
@@ -260,8 +301,23 @@ public sealed partial class TerminalViewer
     {
         lock (_stateLock)
         {
-            _frameHeadingRows = null;   // the per-frame heading→row map is rebuilt lazily
+#if MASRAH
+            if (_screen is MasrahScreen presenter)
+            {
+                presenter.Configure(_theme, _graphicsMode, _cellWidthPx, _cellHeightPx, _solidBackground, ImagePaper);
+                _nextAnimation = long.MaxValue;
+                foreach (var clip in _clips.Values) clip.Visible = false;
+            }
+#endif
             _screen.BeginFrame();
+#if MASRAH
+            if (_editor != null && !_previewOnly && SourceWidth == 0 && _screen is MasrahScreen single)
+            {
+                _editor.Draw(single.Grid, new(0, 0, _screen.Width - 1, ViewportHeight), SourceTheme, Glyphs.Ascii);
+                DrawEditorStatus(); _screen.Flush(); return;
+            }
+#endif
+            if (_expanded != null) { DrawExpandedCode(_expanded); return; }
 
             // Focused single-image view takes over the whole screen (its own clear + hint bar).
             if (_focusMode)
@@ -272,15 +328,18 @@ public sealed partial class TerminalViewer
                 return;
             }
 
-            int height = ViewportHeight;
+            // Clip native pictures at the suggestion list before encoding them. Painting
+            // commands on top of an existing placement would degrade the whole image.
+            int height = ViewportHeight - (_options.UseMasrah && _commandMode ? CompletionRows : 0);
             int width = _screen.Width;
 
             // Sixel graphics aren't erased by per-line text clears, so when the view scrolled and a
             // diagram is (or just was) on screen, hard-clear once to wipe leftover image pixels.
             // Also hard-clear when an overlay (help/TOC) opens or closes so diagrams don't bleed
             // through the panel, or when the cell size changed (font zoom).
-            bool anyDiagramVisible = AnyDiagramVisible(height);
-            bool overlayOpen = _helpMode || _tocMode || _paletteMode || (_slideMode && _showNotes);
+            CollectVisibleMedia(height);
+            bool anyDiagramVisible = _visibleMedia.Count != 0;
+            bool overlayOpen = _helpMode || _tocMode || _paletteMode || (_commandMode && !_options.UseMasrah) || (_slideMode && _showNotes);
             bool scrolled = _scroll != _lastDrawScroll;
             bool overlayChanged = overlayOpen != _overlayOpenLastFrame;
             // An explicit refresh ('r') performs a "clean wipe": render ONE diagram-free frame (text
@@ -292,7 +351,8 @@ public sealed partial class TerminalViewer
             bool cleanWipe = _refreshWipe;
             _refreshWipe = false;
             bool suppressDiagramsThisFrame = false;
-            if (_forceHardClear || cleanWipe || ((scrolled || overlayChanged) && (anyDiagramVisible || _diagramsOnScreenLastFrame)))
+            if (_options.UseMasrah) _forceHardClear = false; // image retirement is part of the native frame diff
+            if (_forceHardClear || cleanWipe || (!_options.UseMasrah && (scrolled || overlayChanged) && (anyDiagramVisible || _diagramsOnScreenLastFrame)))
             {
                 _screen.HardClear();
                 _forceHardClear = false;
@@ -309,15 +369,18 @@ public sealed partial class TerminalViewer
             // Paint the whole screen with the solid background first (overrides terminal
             // transparency, like OpenCode). When solid mode is off, we just clear normally so
             // the terminal's own background shows through.
-            if (_solidBackground)
+            if (_solidBackground && !_options.UseMasrah)
                 _screen.FillBackground(_theme.Background, _screen.Height, _screen.Width);
             _screen.MoveTo(0, 0);
 
             for (int row = 0; row < height; row++)
             {
-                _screen.MoveTo(row, 0);
-                if (_solidBackground) { _screen.SetBackground(_theme.Background); _screen.ClearLineToEnd(); }
-                else _screen.ClearLine();
+                if (!_options.UseMasrah)
+                {
+                    _screen.MoveTo(row, 0);
+                    if (_solidBackground) { _screen.SetBackground(_theme.Background); _screen.ClearLineToEnd(); }
+                    else _screen.ClearLine();
+                }
                 int lineIndex = _scroll + row;
                 if (lineIndex < _lines.Count)
                     DrawLine(_lines[lineIndex], lineIndex, row, width);
@@ -325,9 +388,20 @@ public sealed partial class TerminalViewer
 
             // Don't draw Sixel diagrams while an overlay panel is open — they'd bleed through it.
             // Also skip on the single clear-only frame after a deep clear (see above).
-            if (!_helpMode && !_tocMode && !_paletteMode && !(_slideMode && _showNotes) && !suppressDiagramsThisFrame)
+            if (!overlayOpen && _preview == null && !suppressDiagramsThisFrame)
+            {
                 DrawDiagrams(height);
+#if MASRAH
+                if (_screen is MasrahScreen rich) DrawTypography(rich, height);
+#endif
+            }
+#if MASRAH
+            if (_clips.Count != 0)
+                foreach (var key in _clips.Where(pair => !pair.Value.Visible).Select(pair => pair.Key).ToArray())
+                    if (_clips.Remove(key, out var old)) old.Dispose();
+#endif
             DrawSidebar();
+            DrawSourcePane();
             DrawScrollbar(height);
             DrawHintLabels();
             DrawStatusBar();
@@ -336,25 +410,30 @@ public sealed partial class TerminalViewer
             if (_tocMode) DrawTocOverlay();
             if (_paletteMode) DrawPaletteOverlay();
             if (_helpMode) DrawHelpOverlay();
+            if (_preview != null) DrawFootnote(_preview);
 
             _screen.Reset();
             _screen.Flush();
         }
     }
 
-    private bool AnyDiagramVisible(int height)
+    private readonly List<(int Anchor, string Key, DiagramResult Result)> _visibleMedia = [];
+
+    // A visible reserved row tells us its anchor in O(1), including when the caption is above
+    // the viewport. Repeated images have independent placements and share one decoded raster.
+    private void CollectVisibleMedia(int height)
     {
-        foreach (var (key, result) in _diagramResults)
+        _visibleMedia.Clear();
+        if (_graphicsMode == GraphicsMode.None || _diagramResults.Count == 0) return;
+        for (int i = _scroll; i < Math.Min(_lines.Count, _scroll + height); i++)
         {
-            if (result.Status != DiagramStatus.Ready || result.Png is null) continue;
-            if (ShowsSource(key)) continue;
-            int anchorIndex = FindDiagramLine(key);
-            if (anchorIndex < 0) continue;
-            int rowOnScreen = anchorIndex - _scroll;
-            int rowsTall = DiagramRows(result);
-            if (rowOnScreen < height && rowOnScreen + rowsTall > 0) return true;
+            var line = _lines[i];
+            if (line.ImageRowOffset == 0 || (i != _scroll && line.ImageRowOffset != 1)) continue;
+            int anchor = i - line.ImageRowOffset;
+            if (anchor >= 0 && _lines[anchor].DiagramKey is { } key && !ShowsSource(key) &&
+                _diagramResults.TryGetValue(key, out var result) && result is { Status: DiagramStatus.Ready, Png: not null })
+                _visibleMedia.Add((anchor, key, result));
         }
-        return false;
     }
 
     /// <summary>A one-column scrollbar at the right edge (track + proportional thumb) when the document overflows.</summary>
@@ -362,9 +441,7 @@ public sealed partial class TerminalViewer
     {
         if (!_options.Scrollbar || _lines.Count <= height || height < 3) return;
         int col = _screen.Width - 1;
-        int thumb = Math.Max(1, (int)Math.Round((double)height * height / _lines.Count));
-        int maxScroll = Math.Max(1, _lines.Count - height);
-        int top = (int)Math.Round((double)Math.Min(_scroll, maxScroll) / maxScroll * (height - thumb));
+        var (top, thumb) = ScrollThumb(height);
         for (int row = 0; row < height; row++)
         {
             bool isThumb = row >= top && row < top + thumb;
@@ -378,18 +455,26 @@ public sealed partial class TerminalViewer
     private void DrawLine(DisplayLine line, int lineIndex, int row, int width)
     {
         int offset = ContentOffset;
+#if MASRAH
+        var cache = _screen as MasrahScreen;
+        if (_hitLines.ContainsKey(line) || LineInSelection(lineIndex)) cache = null;
+        else if (_activeLinkOrdinal >= 0 || _hoverLink >= 0)
+            foreach (var run in line.Spans)
+                if (run.LinkId == _activeLinkOrdinal || run.LinkId == _hoverLink) { cache = null; break; }
+        if (cache != null && cache.RestoreLine(line, row, offset, ContentWidth)) return;
+#endif
         // If the line wants a full-width background (e.g. code blocks), paint it first.
-        if (line.LineBackground is { } lineBg)
+        if (!_options.UseMasrah && line.LineBackground is { } lineBg)
         {
             _screen.MoveTo(row, offset).SetBackground(lineBg).ClearLineToEnd();
         }
 
         _screen.MoveTo(row, offset);
         int col = 0;
-        width = Math.Max(1, width - offset);
+        width = Math.Max(1, Math.Min(ContentWidth, width - offset));
         bool lineSelected = _selAnchor is not null && LineInSelection(lineIndex);
-        bool lineHasHit = _hitLines.Count > 0 && _hitLines.Contains(line);
-        bool lineHasActiveLink = _activeLinkOrdinal >= 0;
+        _hitLines.TryGetValue(line, out var marks);
+        int activeLink = _hoverLink >= 0 ? _hoverLink : _activeLinkOrdinal;
         foreach (var span in line.Spans)
         {
             if (col >= width) break;
@@ -399,27 +484,18 @@ public sealed partial class TerminalViewer
             int spanWidth = TextWidth.Of(text);
             if (col + spanWidth > width) { text = TextWidth.TrimToWidth(text, Math.Max(0, width - col)); spanWidth = TextWidth.Of(text); }
 
-            // Search highlight?
-            if (lineHasHit)
+            if (marks != null || lineSelected)
             {
-                DrawSpanWithHighlight(line, span, ref col, width);
-                continue;
-            }
-
-            // Selection highlight (mark mode): render char-by-char so we can flip the background on
-            // the selected cells.
-            if (lineSelected)
-            {
-                DrawSpanWithSelection(lineIndex, span, text, ref col, width);
+                DrawMarkedSpan(line, lineIndex, span, text, marks, ref col);
                 continue;
             }
 
             _screen.Reset();
             var bg = span.Background ?? line.LineBackground ?? (_solidBackground ? _theme.Background : (Rgb?)null);
             // The Tab-cycled active link is drawn inverted so it's obvious which link Enter will open.
-            if (lineHasActiveLink && span.LinkId == _activeLinkOrdinal) bg = _theme.SelectionBackground;
+            if (activeLink >= 0 && span.LinkId == activeLink) bg = _theme.SelectionBackground;
             if (bg is { } b) _screen.SetBackground(b);
-            if (lineHasActiveLink && span.LinkId == _activeLinkOrdinal) _screen.SetForeground(_theme.SelectionForeground);
+            if (activeLink >= 0 && span.LinkId == activeLink) _screen.SetForeground(_theme.SelectionForeground);
             else if (span.Color is { } c) _screen.SetForeground(c);
             else _screen.SetForeground(_theme.Text);
             if (span.Style != CellStyle.None) _screen.SetStyle(span.Style);
@@ -432,12 +508,18 @@ public sealed partial class TerminalViewer
         }
 
         // Pad the rest of a backgrounded line so the block fills the full width.
+#if MASRAH
+        if (_screen is MasrahScreen bidi) bidi.Reorder(line, offset, row, width);
+#endif
         if (line.LineBackground is { } fill && col < width)
         {
             _screen.Reset();
             _screen.SetBackground(fill);
             _screen.Write(new string(' ', width - col));
         }
+#if MASRAH
+        cache?.SaveLine(line, row, offset, width);
+#endif
         _screen.Reset();
     }
 
@@ -457,37 +539,43 @@ public sealed partial class TerminalViewer
         return null;
     }
 
-    private void DrawSpanWithHighlight(DisplayLine line, StyledSpan span, ref int col, int width)
+    private void DrawMarkedSpan(DisplayLine line, int lineIndex, StyledSpan span, string text, List<Highlight>? marks, ref int col)
     {
-        // Render grapheme-by-grapheme so we can flip background on hits within this line, advancing
-        // by display width so wide glyphs stay aligned with the terminal cursor and hit columns.
-        var hits = _searchHits.Where(h => ReferenceEquals(h.Line, line)).ToList();
-        var active = _searchHitIndex >= 0 && _searchHitIndex < _searchHits.Count ? _searchHits[_searchHitIndex] : default;
-        bool activeOnLine = active.Line is not null && ReferenceEquals(active.Line, line);
-        foreach (var ch in TextWidth.Graphemes(span.Text))
+        int next = 0, start = 0, previous = -1;
+        string? href = span.LinkId is { } id && id < _links.Count ? HyperlinkTarget(_links[id].Url) : null;
+        if (href != null) _screen.BeginHyperlink(href, "l" + span.LinkId);
+        for (int i = 0; i < text.Length;)
         {
-            int gw = TextWidth.ElementWidth(ch);
-            if (col + gw > width) break;
-            int here = col;
-            bool isHit = hits.Any(h => here >= h.Col && here < h.Col + h.Len);
-            bool isActive = activeOnLine && here >= active.Col && here < active.Col + active.Len;
-            _screen.Reset();
-            if (isHit)
+            while (marks != null && next < marks.Count && marks[next].End <= col) next++;
+            int kind = IsSelected(lineIndex, col) ? 3 : marks != null && next < marks.Count && marks[next].Col <= col
+                ? marks[next].Hit == _searchHitIndex ? 2 : 1 : 0;
+            if (kind != previous)
             {
-                _screen.SetBackground(isActive ? _theme.SearchActiveBg : _theme.SearchBg);
-                _screen.SetForeground(new Rgb(0, 0, 0));
-            }
-            else
-            {
-                var bg = span.Background ?? line.LineBackground ?? (_solidBackground ? _theme.Background : (Rgb?)null);
-                if (bg is { } b) _screen.SetBackground(b);
-                _screen.SetForeground(span.Color ?? _theme.Text);
+                if (i > start) _screen.Write(text.AsSpan(start, i - start));
+                start = i; previous = kind;
+                _screen.Reset();
+                var paper = kind switch
+                {
+                    1 => _theme.SearchBg,
+                    2 => _theme.SearchActiveBg,
+                    3 => _theme.IsDark ? new Rgb(38, 79, 120) : new Rgb(173, 214, 255),
+                    _ => span.Background ?? line.LineBackground ?? (_solidBackground ? _theme.Background : (Rgb?)null)
+                };
+                if (paper is { } bg) _screen.SetBackground(bg);
+                _screen.SetForeground(kind switch
+                {
+                    1 or 2 => new Rgb(0, 0, 0),
+                    3 => _theme.IsDark ? new Rgb(245, 248, 252) : new Rgb(16, 18, 24),
+                    _ => span.Color ?? _theme.Text
+                });
                 if (span.Style != CellStyle.None) _screen.SetStyle(span.Style);
             }
-            _screen.Write(ch);
-            col += gw;
+            int length = System.Globalization.StringInfo.GetNextTextElementLength(text.AsSpan(i));
+            col += length == 1 && text[i] is >= ' ' and <= '~' ? 1 : TextWidth.ElementWidth(text.Substring(i, length));
+            i += length;
         }
-        _screen.Reset();
+        if (start < text.Length) _screen.Write(text.AsSpan(start));
+        if (href != null) _screen.EndHyperlink();
     }
 
     // ---------------- diagrams (Sixel) ----------------
@@ -498,19 +586,33 @@ public sealed partial class TerminalViewer
     private readonly Dictionary<string, string> _sixelCache = new();
     private readonly Dictionary<string, IReadOnlyList<string>> _halfBlockCache = new();
 
-    // Focused-view scaled bitmap: a single entry, rebuilt when the key/size/theme/zoom changes.
-    private SKBitmap? _focusScaled;
-    private string _focusScaledKey = "";
+    private FocusTexture? _focusTexture;
+    private void ClearFocusTexture()
+    {
+        _focusTexture?.Dispose();
+        _focusTexture = null;
+    }
 
     private void ClearDiagramCaches()
     {
+#if MASRAH
+        ClearAnimation();
+#endif
         foreach (var bmp in _scaledDiagramCache.Values) bmp.Dispose();
         _scaledDiagramCache.Clear();
         _sixelCache.Clear();
         _halfBlockCache.Clear();
-        _focusScaled?.Dispose();
-        _focusScaled = null;
-        _focusScaledKey = "";
+        ClearFocusTexture();
+    }
+
+    private void InvalidateMedia(string key)
+    {
+        foreach (var name in _scaledDiagramCache.Keys.Where(k => k.StartsWith(key + "-", StringComparison.Ordinal) || k.StartsWith("table:" + key + ":", StringComparison.Ordinal)).ToArray())
+            if (_scaledDiagramCache.Remove(name, out var bitmap)) bitmap.Dispose();
+        foreach (var name in _sixelCache.Keys.Where(k => k.StartsWith(key + "-", StringComparison.Ordinal)).ToArray()) _sixelCache.Remove(name);
+        foreach (var name in _halfBlockCache.Keys.Where(k => k.StartsWith(key + "-", StringComparison.Ordinal)).ToArray()) _halfBlockCache.Remove(name);
+        _lightCardDecision.Remove(key);
+        if (key == _focusKey) ClearFocusTexture();
     }
 
     // High-quality resampler for the PNG fallback (Mitchell cubic): far smoother than the default
@@ -520,13 +622,12 @@ public sealed partial class TerminalViewer
     private SKBitmap GetScaledDiagram(string key, DiagramResult result)
     {
         int indent = IndentFor(key);
-        var cacheKey = $"{key}-{(_theme.IsDark ? "d" : "l")}-{_screen.Width}-{_cellHeightPx}-{_diagramZoom}-{indent}";
-        if (_scaledDiagramCache.TryGetValue(cacheKey, out var cached) && !cached.IsNull) return cached;
-
         // Size from the source pixel dimensions (same aspect as the SVG, when present).
         int srcW = result.PixelWidth > 0 ? result.PixelWidth : 1;
         int srcH = result.PixelHeight > 0 ? result.PixelHeight : 1;
-        var (w, h) = ScaledSize(srcW, srcH, MaxDiagramRows, indent);
+        var (w, h) = ScaledSize(srcW, srcH, indent);
+        var cacheKey = $"{key}-{w}x{h}-{_cellHeightPx}";
+        if (_scaledDiagramCache.TryGetValue(cacheKey, out var cached) && !cached.IsNull) return cached;
         // Snap height UP to a whole number of cell rows so every scroll crop aligns exactly to a
         // row boundary — otherwise the partial last row makes the image jitter while scrolling.
         int rows = Math.Max(1, (int)Math.Ceiling(h / (double)_cellHeightPx));
@@ -534,8 +635,23 @@ public sealed partial class TerminalViewer
 
         bool isImage = key.StartsWith("img-") || key.StartsWith("imgrp-");
         var scaled = ComposeScaledBitmap(key, result, w, h, snappedH, isImage);
-        _scaledDiagramCache[cacheKey] = scaled;
+        CacheBitmap(cacheKey, scaled);
         return scaled;
+    }
+
+    private void CacheBitmap(string key, SKBitmap bitmap)
+    {
+        // Bound the decoded working set independently of the encoded-packet caches.
+        long bytes = bitmap.ByteCount;
+        foreach (var other in _scaledDiagramCache.Values) bytes += other.ByteCount;
+        while (_scaledDiagramCache.Count > 0 && (bytes > 64L * 1024 * 1024 || _scaledDiagramCache.Count >= 64))
+        {
+            var oldest = _scaledDiagramCache.First();
+            _scaledDiagramCache.Remove(oldest.Key);
+            bytes -= oldest.Value.ByteCount;
+            oldest.Value.Dispose();
+        }
+        _scaledDiagramCache[key] = bitmap;
     }
 
     /// <summary>The column an image/diagram is drawn at: its first anchor's block indentation.</summary>
@@ -561,15 +677,10 @@ public sealed partial class TerminalViewer
         // onto the dark theme background. For *images* (not diagrams, which are theme-aware), give
         // such content a light "card" backdrop so it stays visible — like GitHub does in dark mode.
         bool lightCard = _theme.IsDark && isImage && content is not null && NeedsLightCard(key, content);
-        var backdrop = lightCard ? new Rgb(0xf6, 0xf8, 0xfa) : _theme.Background;
-        // Protocols that carry alpha (kitty, iTerm2) can sit directly on a transparent terminal
-        // background; Sixel/half-block must be flattened onto the theme colour.
-        bool keepAlpha = !lightCard && !_solidBackground && _graphicsMode is GraphicsMode.Kitty or GraphicsMode.ITerm2;
-
         var scaled = new SKBitmap(w, snappedH);
         using (var canvas = new SKCanvas(scaled))
         {
-            canvas.Clear(keepAlpha ? SKColors.Transparent : ToSkColor(backdrop));
+            canvas.Clear(MediaPaper(lightCard));
             if (content is not null)
             {
                 // Center within the snapped canvas (fit may leave a hair of slack on one axis).
@@ -642,57 +753,55 @@ public sealed partial class TerminalViewer
 
     private static SKColor ToSkColor(Rgb c) => new(c.R, c.G, c.B);
 
-    /// <summary>Maximum on-screen height (in rows) a diagram is allowed to occupy at its fixed size.</summary>
-    private int MaxDiagramRows => Math.Max(8, (int)(Math.Min(ViewportHeight - 2, 30) * Math.Pow(1.25, Math.Max(0, _diagramZoom))));
+    private SKColor MediaPaper(bool lightCard) => lightCard ? new SKColor(0xf6, 0xf8, 0xfa) :
+        !_solidBackground && _graphicsMode is GraphicsMode.Kitty or GraphicsMode.ITerm2 ? SKColors.Transparent : ToSkColor(ImagePaper);
 
     private void DrawDiagrams(int height)
     {
         if (_graphicsMode == GraphicsMode.None) return; // captions only; nothing to draw
+#if MASRAH
+        if (_screen is MasrahScreen tableScreen) DrawTableMedia(tableScreen, height);
+#endif
 
-        foreach (var (key, result) in _diagramResults)
+        foreach (var (anchorIndex, key, result) in _visibleMedia)
         {
-            if (result.Status != DiagramStatus.Ready || result.Png is null) continue;
-            if (ShowsSource(key)) continue;   // rows hold the source/box art instead
-
             var scaled = GetScaledDiagram(key, result);
             int imgRows = (int)Math.Ceiling(scaled.Height / (double)_cellHeightPx);
             int drawCol = 1 + IndentFor(key) + ContentOffset;
-
-            // The same image/diagram can appear multiple times in a document (e.g. the same logo.png
-            // used both standalone and inside a link). Draw at EVERY anchor with this key, not just
-            // the first, so duplicate references all render.
-            foreach (int anchorIndex in FindAllDiagramLines(key))
+#if MASRAH
+            if (_screen is MasrahScreen presenter)
             {
-                int imageTopRow = (anchorIndex + 1) - _scroll;
-                int imageBottomRow = imageTopRow + imgRows;     // exclusive
-
-                if (imageBottomRow <= 0 || imageTopRow >= height) continue;
-
-                int topCropRows = imageTopRow < 0 ? -imageTopRow : 0;          // rows hidden above
-                int drawRow = imageTopRow < 0 ? 0 : imageTopRow;              // first on-screen row
-                int visibleRows = Math.Min(imageBottomRow, height) - drawRow; // rows visible on screen
-                if (visibleRows < 1) continue;
-
-                int srcY = Math.Clamp(topCropRows * _cellHeightPx, 0, scaled.Height);
-                int srcH = Math.Clamp(visibleRows * _cellHeightPx, 1, scaled.Height - srcY);
-                if (srcH < 1) continue;
-
-                if (_graphicsMode == GraphicsMode.HalfBlock)
-                {
-                    DrawHalfBlockSlice(key, scaled, srcY, srcH, drawRow, topCropRows, drawCol);
-                    continue;
-                }
-
-                var cacheKey = $"{key}-{(_theme.IsDark ? "d" : "l")}-{_screen.Width}-{srcY}-{srcH}-{_graphicsMode}";
-                if (!_sixelCache.TryGetValue(cacheKey, out var sixel))
-                {
-                    sixel = BuildCroppedGraphics(scaled, srcY, srcH, cacheKey, visibleRows);
-                    _sixelCache[cacheKey] = sixel;
-                }
-
-                _screen.MoveTo(drawRow, drawCol);
-                _screen.WriteEscape(sixel);
+                int cols = Math.Max(1, (scaled.Width + _cellWidthPx - 1) / _cellWidthPx);
+                int x = drawCol + Math.Max(0, ContentWidth - IndentFor(key) - 1 - cols) / 2;
+                var slot = new Masrah.Rect(x, anchorIndex + 1 - _scroll, cols, imgRows);
+                if (!DrawAnimation(presenter, result, slot, height)) presenter.DrawImage(scaled, slot, height);
+                continue;
             }
+#endif
+
+            int imageTopRow = anchorIndex + 1 - _scroll;
+            int topCropRows = Math.Max(0, -imageTopRow);
+            int drawRow = Math.Max(0, imageTopRow);
+            int visibleRows = Math.Min(imageTopRow + imgRows, height) - drawRow;
+            if (visibleRows < 1) continue;
+            int srcY = topCropRows * _cellHeightPx;
+            int srcH = Math.Min(visibleRows * _cellHeightPx, scaled.Height - srcY);
+            if (srcH < 1) continue;
+            if (_graphicsMode == GraphicsMode.HalfBlock)
+            {
+                DrawHalfBlockSlice(key, scaled, srcY, srcH, drawRow, topCropRows, drawCol);
+                continue;
+            }
+            var cacheKey = $"{key}-{(_theme.IsDark ? "d" : "l")}-{_screen.Width}-{srcY}-{srcH}-{_graphicsMode}";
+            if (!_sixelCache.TryGetValue(cacheKey, out var sixel))
+            {
+                sixel = BuildCroppedGraphics(scaled, srcY, srcH, cacheKey, visibleRows);
+                if (_sixelCache.Count >= 32 || _sixelCache.Values.Sum(packet => (long)packet.Length) + sixel.Length > 8 * 1024 * 1024)
+                    _sixelCache.Clear();
+                if (sixel.Length <= 8 * 1024 * 1024) _sixelCache[cacheKey] = sixel;
+            }
+            _screen.MoveTo(drawRow, drawCol);
+            _screen.WriteEscape(sixel);
         }
     }
 
@@ -759,16 +868,16 @@ public sealed partial class TerminalViewer
     /// Computes the scaled pixel size of a diagram so it fits the available width and a given number
     /// of terminal rows of height.
     /// </summary>
-    private (int Width, int Height) ScaledSize(int pxWidth, int pxHeight, int maxRows, int indent = 0)
+    private (int Width, int Height) ScaledSize(int pxWidth, int pxHeight, int indent = 0)
     {
-        double zoom = Math.Pow(1.25, _diagramZoom);   // Ctrl+wheel zoom steps
         int maxWidthPx = Math.Max(_cellWidthPx, (ContentWidth - 1 - indent) * _cellWidthPx);
-        int maxHeightPx = Math.Max(_cellHeightPx, maxRows * _cellHeightPx);
+        int maxHeightPx = BaseImageRows * _cellHeightPx;
         // Base fit scale (never upscales past the source at zoom 0), then apply the zoom factor.
         double fit = Math.Min(maxWidthPx / (double)pxWidth, maxHeightPx / (double)pxHeight);
-        double scale = Math.Min(1.0, fit) * zoom;
-        // Still clamp so an enlarged image can't exceed the usable width.
-        scale = Math.Min(scale, maxWidthPx / (double)pxWidth);
+        double scale = Math.Min(1.0, fit) * MediaScale;
+        // Do not multiply the height budget and then the fitted result by the same zoom.
+        scale = Math.Min(scale, Math.Min(maxWidthPx, 4096) / (double)pxWidth);
+        scale = Math.Min(scale, Math.Min(ImageRows * _cellHeightPx, 4096) / (double)pxHeight);
         int w = Math.Max(1, (int)(pxWidth * scale));
         int h = Math.Max(1, (int)(pxHeight * scale));
         return (w, h);
@@ -792,27 +901,16 @@ public sealed partial class TerminalViewer
     private int DiagramRows(DiagramResult result)
     {
         if (result.Png is null || result.PixelWidth <= 0 || result.PixelHeight <= 0) return 1;
-        var (_, h) = ScaledSize(result.PixelWidth, result.PixelHeight, MaxDiagramRows, IndentFor(result.Key));
+        var (_, h) = ScaledSize(result.PixelWidth, result.PixelHeight, IndentFor(result.Key));
         return Math.Max(1, (int)Math.Ceiling(h / (double)_cellHeightPx));
-    }
-
-    private int FindDiagramLine(string key)
-    {
-        for (int i = 0; i < _lines.Count; i++)
-            if (_lines[i].DiagramKey == key) return i;
-        return -1;
-    }
-
-    /// <summary>Yields every anchor line index for a key (a diagram/image may appear more than once).</summary>
-    private IEnumerable<int> FindAllDiagramLines(string key)
-    {
-        for (int i = 0; i < _lines.Count; i++)
-            if (_lines[i].DiagramKey == key) yield return i;
     }
 
     // ---------------- status bar ----------------
     private void DrawStatusBar()
     {
+#if MASRAH
+        if (_editor != null) { DrawEditorStatus(); return; }
+#endif
         int row = _screen.Height - 1;
         _screen.MoveTo(row, 0).ClearLine();
         _screen.SetBackground(_theme.BackgroundElevated);
@@ -830,11 +928,16 @@ public sealed partial class TerminalViewer
         }
         else if (_commandMode)
         {
-            left = $" :{_commandText}{Glyphs.Cursor}";
+            DrawCommandBar();
+            return;
         }
         else if (_hintMode)
         {
             left = $" link hints: type a label{(_hintTyped.Length > 0 ? " (" + _hintTyped + "…)" : "")}  esc cancels";
+        }
+        else if (_pendingExternalUrl == null && (uint)_hoverLink < _links.Count)
+        {
+            left = " " + _links[_hoverLink].Url;
         }
         else if (_statusMessage is not null)
         {
@@ -851,6 +954,7 @@ public sealed partial class TerminalViewer
             left = $" {Breadcrumb()}  {pct}%";
             if (_searchHits.Count > 0 && _searchHitIndex >= 0) left += $"  /{Truncate(_searchQuery, 16)} {_searchHitIndex + 1}/{_searchHits.Count}";
             if (_selectionMode) left += "  [SELECT]";
+            if (_terminalMouse) left += "  [mouse off]";
             if (_follow) left += "  [FOLLOW]";
             else if (_watchPaused) left += "  [paused]";
             if (_count > 0) left += $"  {_count}";
@@ -868,7 +972,11 @@ public sealed partial class TerminalViewer
         string files = k.Label(EditorAction.QuickOpen, "Ctrl-p"), cmd = k.Label(EditorAction.Command, ":");
         // Candidate hints, widest first; the first one that fits beside the left text wins, so a
         // long breadcrumb degrades the hint gracefully instead of hiding it altogether.
-        string[] hints = _slideMode ? [SlideHelpHint(width)] :
+        string widthHint = $"{k.Label(EditorAction.ToggleWidth, "w")} width";
+        string[] hints = _slideMode ? [SlideHelpHint(width)] : _options.UseMasrah ?
+        [$"{find} find   {toc} contents   {widthHint} {ContentWidth}   V source   i edit   {(_terminalMouse ? ":mouse on" : "Ctrl+wheel images")}   v inspect   {q} help   {quit} quit ",
+         $"{find} find   {toc} contents   {widthHint} {ContentWidth}   V source   i edit   {q} help   {quit} quit ",
+         $"{find} find   {widthHint}   {q} help ", $"{q} help "] :
         [
             $"{j}/{kk} gg/G move  Ctrl+f/b page  {find}:search {n}/N  {toc}:toc  {f}:links  {m}:mark  {y}:copy  za:fold  {files}:files  {cmd}{(cmd == ":" ? " " : ":")}cmd  {o}:browser  {q}:help  {quit}:quit ",
             $"{j}/{kk}·gg/G move  Ctrl+f/b·d/u page  {find}:search {n}/N  {toc}:toc  {f}:links  {y}:copy  {m}:mark  za:fold  {k.Label(EditorAction.ToggleTheme, "[")}:theme  {o}:browser  {q}:help  {quit}:quit ",
@@ -881,6 +989,9 @@ public sealed partial class TerminalViewer
         var sb = new StringBuilder();
         sb.Append(left);
         int helpW = TextWidth.Of(help);
+        int hintIndex = help.IndexOf(widthHint, StringComparison.Ordinal);
+        _widthButton = hintIndex < 0 ? -1 : width - helpW + TextWidth.OfPrefix(help, hintIndex);
+        _widthButtonEnd = _widthButton + TextWidth.Of(widthHint);
         int padding = width - leftW - helpW;
         if (padding > 0) sb.Append(new string(' ', padding));
         sb.Append(help);
@@ -888,9 +999,9 @@ public sealed partial class TerminalViewer
         _screen.Write(text);
         _screen.Reset();
     }
-    // Heading id → visible row, rebuilt at most once per frame (Draw() resets it): the breadcrumb
-    // and the TOC overlay would otherwise scan the whole line list once per heading, every frame.
+    // Invalidated on projection or insertion of reserved rows, never on ordinary scrolling.
     private Dictionary<string, int>? _frameHeadingRows;
+    private readonly List<(int Row, string Crumb, string Title)> _breadcrumbs = [];
 
     private Dictionary<string, int> HeadingRows()
     {
@@ -898,6 +1009,15 @@ public sealed partial class TerminalViewer
         var map = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int i = 0; i < _lines.Count; i++)
             if (_lines[i].HeadingId is { } id) map.TryAdd(id, i);
+        _breadcrumbs.Clear();
+        var trail = new List<TocEntry>();
+        foreach (var entry in _toc)
+        {
+            if (!map.TryGetValue(entry.Id, out int row)) continue;
+            while (trail.Count > 0 && trail[^1].Level >= entry.Level) trail.RemoveAt(trail.Count - 1);
+            trail.Add(entry);
+            _breadcrumbs.Add((row, string.Join(Glyphs.Crumb, trail.Select(t => t.Title)), entry.Title));
+        }
         return _frameHeadingRows = map;
     }
 
@@ -906,29 +1026,27 @@ public sealed partial class TerminalViewer
     {
         var name = _options.DisplayName ?? Path.GetFileName(_currentPath);
         if (_toc.Count == 0) return name;
-        // Walk the TOC to the deepest heading at or above the top of the viewport, keeping ancestors.
-        var rows = HeadingRows();
-        var trail = new List<TocEntry>();
-        foreach (var e in _toc)
+        HeadingRows();
+        int lo = 0, hi = _breadcrumbs.Count;
+        while (lo < hi)
         {
-            if (!rows.TryGetValue(e.Id, out int line) || line > _scroll) continue;
-            while (trail.Count > 0 && trail[^1].Level >= e.Level) trail.RemoveAt(trail.Count - 1);
-            trail.Add(e);
+            int middle = (lo + hi) / 2;
+            if (_breadcrumbs[middle].Row <= _scroll) lo = middle + 1; else hi = middle;
         }
-        if (trail.Count == 0) return name;
+        if (lo == 0) return name;
+        var current = _breadcrumbs[lo - 1];
         int room = Math.Max(20, _screen.Width / 2);
-        var crumb = name + Glyphs.Crumb + string.Join(Glyphs.Crumb, trail.Select(t => t.Title));
-        return TextWidth.Of(crumb) <= room ? crumb : Glyphs.Ellipsis + Glyphs.Crumb + Truncate(trail[^1].Title, room - 6);
+        var crumb = name + Glyphs.Crumb + current.Crumb;
+        return TextWidth.Of(crumb) <= room ? crumb : Glyphs.Ellipsis + Glyphs.Crumb + Truncate(current.Title, room - 6);
     }
 
     // ---------------- focused image view ----------------
-    // Renders ONE image/diagram scaled to fill the whole viewport (bypassing the inline row cap),
-    // centered, with zoom (_focusZoom) and pan (_focusPanRows/_focusPanCols). Both axes can be
-    // cropped, so it uses a general rectangle crop rather than the inline vertical-only slice path.
+    // Zoom/pan affect the transform, never the size of the backing store. Always measure the
+    // original, even after a sharper Mermaid render arrives with slightly different rounding.
     private void DrawFocusView()
     {
         _forceHardClear = false;
-        _screen.HardClear();
+        if (!_options.UseMasrah) _screen.HardClear();
         if (_solidBackground) _screen.FillBackground(_theme.Background, _screen.Height, _screen.Width);
 
         DiagramResult? baseResult = null;
@@ -947,82 +1065,59 @@ public sealed partial class TerminalViewer
             return;
         }
 
-        // Use the highest-resolution render we currently have for this diagram; if the display is
-        // still upscaling it, kick off a crisper re-render in the background (mermaid only).
-        var result = FocusSource(_focusKey!, baseResult);
-        var scaled = GetFocusScaled(_focusKey!, result);
-        MaybeRequestFocusHiRes(_focusKey!, baseResult, scaled.Width);
-
-        int imgRows = Math.Max(1, scaled.Height / _cellHeightPx);
-        int imgCols = Math.Max(1, (int)Math.Ceiling(scaled.Width / (double)_cellWidthPx));
-
-        int viewRows = ViewportHeight;
-        int viewCols = _screen.Width;
-
-        // Where the image's top-left sits on screen. Centered when smaller than the view; when larger,
-        // the pan value slides the visible window (clamped so the image can't leave the screen).
-        int marginRows = (viewRows - imgRows) / 2;
-        int marginCols = (viewCols - imgCols) / 2;
-
-        int minTop, maxTop, minLeft, maxLeft;
-        if (imgRows <= viewRows) { minTop = maxTop = marginRows; }
-        else { minTop = viewRows - imgRows; maxTop = 0; }
-        if (imgCols <= viewCols) { minLeft = maxLeft = marginCols; }
-        else { minLeft = viewCols - imgCols; maxLeft = 0; }
-
-        // Clamp the pan to the valid range and persist it, so a big mouse drag (or key pan) can't
-        // push the pan state past the edge and leave a "dead zone" on the way back.
-        _focusPanRows = Math.Clamp(_focusPanRows, marginRows - maxTop, marginRows - minTop);
-        _focusPanCols = Math.Clamp(_focusPanCols, marginCols - maxLeft, marginCols - minLeft);
-
-        int screenTopRow = marginRows - _focusPanRows;
-        int screenLeftCol = marginCols - _focusPanCols;
-
-        // Visible crop in image-cell space.
-        int srcCellRow = Math.Max(0, -screenTopRow);
-        int drawRow = Math.Max(0, screenTopRow);
-        int visRows = Math.Min(imgRows - srcCellRow, viewRows - drawRow);
-
-        int srcCellCol = Math.Max(0, -screenLeftCol);
-        int drawCol = Math.Max(0, screenLeftCol);
-        int visCols = Math.Min(imgCols - srcCellCol, viewCols - drawCol);
-
-        if (visRows < 1 || visCols < 1) { DrawFocusHint(); return; }
-
-        int srcX = Math.Clamp(srcCellCol * _cellWidthPx, 0, scaled.Width);
-        int srcY = Math.Clamp(srcCellRow * _cellHeightPx, 0, scaled.Height);
-        int srcW = Math.Min(visCols * _cellWidthPx, scaled.Width - srcX);
-        int srcH = Math.Min(visRows * _cellHeightPx, scaled.Height - srcY);
-        if (srcW < 1 || srcH < 1) { DrawFocusHint(); return; }
-
-        using var crop = new SKBitmap(srcW, srcH);
-        using (var canvas = new SKCanvas(crop))
+        var key = _focusKey!;
+        var result = FocusSource(key, baseResult);
+        var view = FocusGeometry(baseResult);
+        _focusPanCols = view.PanX;
+        _focusPanRows = view.PanY;
+        bool fast = _focusSettleAt != 0;
+        var pitch = FocusPitch;
+        if (!fast) MaybeRequestFocusHiRes(key, baseResult, (int)Math.Round(view.Width * pitch.Width));
+        if (!ReferenceEquals(_focusTexture?.Source, result))
         {
-            canvas.Clear(ToSkColor(_theme.Background));
-            canvas.DrawBitmap(scaled, new SKRect(srcX, srcY, srcX + srcW, srcY + srcH),
-                new SKRect(0, 0, srcW, srcH));
+            ClearFocusTexture();
+            _focusTexture = new FocusTexture(result);
         }
-
-        if (_graphicsMode == GraphicsMode.HalfBlock)
+        if (_theme.IsDark && FocusLabel(key) == "image" && !_lightCardDecision.ContainsKey(key))
         {
-            // Two pixel rows per terminal row; width is one pixel per cell.
-            using var resized = crop.Resize(new SKImageInfo(Math.Max(1, visCols), Math.Max(1, visRows * 2)),
-                _highQualitySampling) ?? crop;
-            var lines = HalfBlockEncoder.Encode(resized, _theme.Background, _screen.Colors);
-            for (int i = 0; i < lines.Count && drawRow + i < viewRows; i++)
+            using var sample = RenderContentToFit(result, 64, 64);
+            if (sample != null) NeedsLightCard(key, sample);
+        }
+        bool blocks = _graphicsMode == GraphicsMode.HalfBlock;
+        bool stretch = _options.UseMasrah || _graphicsMode != GraphicsMode.Sixel;
+        var (w, h) = view.Samples(pitch.Width, pitch.Height, fast && stretch && !blocks);
+        var crop = _focusTexture!.Render(view, w, h, MediaPaper(_theme.IsDark && _lightCardDecision.GetValueOrDefault(key)), fast);
+        if (crop == null)
+        {
+            _screen.MoveTo(0, 0).SetForeground(_theme.Muted).Write("Image could not be decoded.");
+            DrawFocusHint();
+            return;
+        }
+#if MASRAH
+        if (_screen is MasrahScreen presenter)
+        {
+            presenter.DrawFocus(crop, new(view.X, view.Y, view.VisibleColumns, view.VisibleRows), pitch);
+            DrawFocusHint();
+            return;
+        }
+#endif
+        if (blocks)
+        {
+            var lines = HalfBlockEncoder.Encode(crop, ImagePaper, _screen.Colors);
+            for (int i = 0; i < lines.Count && view.Y + i < ViewportHeight; i++)
             {
-                _screen.MoveTo(drawRow + i, drawCol);
+                _screen.MoveTo(view.Y + i, view.X);
                 _screen.WriteEscape(lines[i]);
             }
         }
         else
         {
-            _screen.MoveTo(drawRow, drawCol);
+            _screen.MoveTo(view.Y, view.X);
             _screen.WriteEscape(_graphicsMode switch
             {
-                GraphicsMode.Kitty => KittyEncoder.Encode(crop, visCols, visRows, KittyEncoder.IdFor("focus")),
-                GraphicsMode.ITerm2 => ITerm2Encoder.Encode(crop, visCols, visRows),
-                _ => SixelEncoder.Encode(crop, _theme.Background),
+                GraphicsMode.Kitty => KittyEncoder.Encode(crop, view.VisibleColumns, view.VisibleRows, KittyEncoder.IdFor("focus")),
+                GraphicsMode.ITerm2 => ITerm2Encoder.Encode(crop, view.VisibleColumns, view.VisibleRows),
+                _ => SixelEncoder.Encode(crop, ImagePaper),
             });
         }
 
@@ -1054,7 +1149,7 @@ public sealed partial class TerminalViewer
 
         double needed = displayWidthPx / (double)baseResult.PixelWidth;
         double bucket = NextScaleBucket(needed);
-        if (bucket <= _focusHiResScale || bucket <= _focusHiResInFlight) return; // have/getting this or better
+        if (bucket <= _focusHiResScale || _focusHiResInFlight > 0) return;
 
         _focusHiResInFlight = bucket;
         var theme = _diagramTheme;
@@ -1065,20 +1160,21 @@ public sealed partial class TerminalViewer
                 var hires = await _diagrams.RenderAtScaleAsync(req, theme, bucket, _lifetimeCts.Token);
                 lock (_stateLock)
                 {
+                    if (!_focusMode || _focusKey != key || _focusHiResInFlight != bucket) return;
                     _focusHiResInFlight = 0;
-                    if (hires.Status == DiagramStatus.Ready && hires.Png is not null
-                        && _focusMode && _focusKey == key)
+                    if (hires.Status == DiagramStatus.Ready && hires.Png is not null && _diagramTheme == theme &&
+                        ReferenceEquals(_diagramResults.GetValueOrDefault(key), baseResult))
                     {
                         _focusHiResKey = key;
                         _focusHiResResult = hires;
                         _focusHiResScale = bucket;
-                        _focusScaledKey = "";       // force the scaled cache to rebuild from the hi-res source
+                        ClearFocusTexture();
                         _forceHardClear = true;
                         _dirty = true;
                     }
                 }
             }
-            catch { lock (_stateLock) { _focusHiResInFlight = 0; } }
+            catch { lock (_stateLock) { if (_focusKey == key && _focusHiResInFlight == bucket) _focusHiResInFlight = 0; } }
         });
     }
 
@@ -1090,49 +1186,6 @@ public sealed partial class TerminalViewer
         return FocusScaleBuckets[^1];
     }
     private static readonly double[] FocusScaleBuckets = { 1.5, 2, 3, 4, 6, 8 };
-
-    /// <summary>Scales the focused image to fit the viewport (contain) times the zoom factor, cached.</summary>
-    private SKBitmap GetFocusScaled(string key, DiagramResult result)
-    {
-        // Include the source resolution in the key so switching from the base to a hi-res render
-        // (same key/theme/zoom) rebuilds instead of returning the stale, softer bitmap.
-        string ck = $"{key}-{(_theme.IsDark ? "d" : "l")}-{_screen.Width}-{ViewportHeight}-{_cellWidthPx}-{_cellHeightPx}-{_focusZoom}-{result.PixelWidth}x{result.PixelHeight}";
-        if (_focusScaledKey == ck && _focusScaled is { IsNull: false }) return _focusScaled;
-
-        _focusScaled?.Dispose();
-
-        // Size from the source pixel dimensions (same aspect as the SVG, when present) so we don't
-        // have to decode the PNG just to measure it.
-        int srcW = result.PixelWidth > 0 ? result.PixelWidth : 1;
-        int srcH = result.PixelHeight > 0 ? result.PixelHeight : 1;
-        double zoom = Math.Pow(1.25, _focusZoom);
-        int maxW = Math.Max(_cellWidthPx, (_screen.Width - 1) * _cellWidthPx);
-        int maxH = Math.Max(_cellHeightPx, ViewportHeight * _cellHeightPx);
-        double fit = Math.Min(maxW / (double)srcW, maxH / (double)srcH);
-        double scale = fit * zoom;
-        int w = Math.Max(1, (int)(srcW * scale));
-        int h = Math.Max(1, (int)(srcH * scale));
-
-        // OOM guard: extreme zoom could otherwise ask for a multi-gigabyte bitmap (and the compose
-        // step briefly holds two of them). Cap the total pixel budget and scale the target down to
-        // fit — the view crops to the viewport anyway.
-        const long maxPixels = 32_000_000; // ~128 MB RGBA
-        if ((long)w * h > maxPixels)
-        {
-            double k = Math.Sqrt(maxPixels / ((double)w * h));
-            w = Math.Max(1, (int)(w * k));
-            h = Math.Max(1, (int)(h * k));
-        }
-
-        int rows = Math.Max(1, (int)Math.Ceiling(h / (double)_cellHeightPx));
-        int snappedH = rows * _cellHeightPx;
-
-        bool isImage = key.StartsWith("img-") || key.StartsWith("imgrp-");
-        var scaled = ComposeScaledBitmap(key, result, w, h, snappedH, isImage);
-        _focusScaled = scaled;
-        _focusScaledKey = ck;
-        return scaled;
-    }
 
     private void DrawFocusHint()
     {
@@ -1151,21 +1204,23 @@ public sealed partial class TerminalViewer
         else
         {
             string kind = _focusKey is not null ? FocusLabel(_focusKey) : "image";
-            string zoom = _focusZoom == 0 ? "fit" : $"+{_focusZoom}";
+            string zoom = _focusZoom == 0 ? "fit 100%" : $"{Math.Round(FocusViewport.Magnification(_focusZoom) * 100)}%";
             string sharpening = _focusHiResInFlight > 0 ? "  sharpening…" : "";
             left = $" Focus {kind}  [{zoom}]{sharpening}";
         }
-        string help = " +/-·wheel zoom  drag·hjkl pan  0 reset  o app  b browser  esc close ";
-
         int width = _screen.Width;
-        var sb = new StringBuilder();
-        sb.Append(left);
-        int padding = width - left.Length - help.Length;
-        if (padding > 0) sb.Append(new string(' ', padding));
-        if (left.Length + help.Length <= width) sb.Append(help);
-        var text = sb.ToString();
-        if (text.Length > width) text = text[..width];
-        _screen.Write(text);
+        var gallery = ReadyImageKeysInOrder();
+        int current = _focusKey == null ? -1 : gallery.IndexOf(_focusKey);
+        string count = current < 0 ? "" : $" {current + 1}/{gallery.Count} ";
+        string[] hints = [ _focusZoom <= 0 ? "←/→ or p/n prev/next  wheel or +/- zoom  0 fit  o app  b browser  Esc close " :
+            "p/n prev/next  drag or arrows pan  wheel or +/- zoom  0 fit  Esc close ", "p/n prev/next  +/- zoom  0 fit  Esc close ", "p/n  +/-  0 fit  Esc ", "Esc " ];
+        int available = width - count.Length - Math.Min(25, TextWidth.Of(left));
+        string help = hints.FirstOrDefault(h => TextWidth.Of(h) < available) ?? "";
+        int room = width - TextWidth.Of(help) - count.Length;
+        string label = TextWidth.TrimToWidth(left, room);
+        _screen.SetForeground(_theme.Accent).SetStyle(CellStyle.Bold).Write(count).SetStyle(CellStyle.None)
+            .SetForeground(_theme.Text).Write(label).Write(new string(' ', Math.Max(0, room - TextWidth.Of(label))))
+            .SetForeground(_theme.Link).Write(help);
         _screen.Reset();
     }
 

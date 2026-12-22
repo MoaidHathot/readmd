@@ -16,59 +16,33 @@ public sealed partial class TerminalViewer
         return line >= sLine && line <= eLine;
     }
 
-    /// <summary>Renders a span char-by-char, flipping the background on selected cells.</summary>
-    private void DrawSpanWithSelection(int lineIndex, StyledSpan span, string text, ref int col, int width)
-    {
-        var selBg = _theme.IsDark ? new Rgb(38, 79, 120) : new Rgb(173, 214, 255); // selection blue
-        var baseBg = span.Background ?? (_solidBackground ? _theme.Background : (Rgb?)null);
-        foreach (var ch in TextWidth.Graphemes(text))
-        {
-            int gw = TextWidth.ElementWidth(ch);
-            if (col + gw > width) break;
-            _screen.Reset();
-            if (IsSelected(lineIndex, col))
-            {
-                _screen.SetBackground(selBg);
-                _screen.SetForeground(_theme.IsDark ? new Rgb(245, 248, 252) : new Rgb(16, 18, 24));
-            }
-            else
-            {
-                if (baseBg is { } b) _screen.SetBackground(b);
-                _screen.SetForeground(span.Color ?? _theme.Text);
-                if (span.Style != CellStyle.None) _screen.SetStyle(span.Style);
-            }
-            _screen.Write(ch);
-            col += gw;
-        }
-    }
-
     private void ClearSelection()
     {
         if (_selAnchor is not null) { _selAnchor = null; _dirty = true; }
     }
 
     /// <summary>Begins a selection at the clicked screen cell (mark mode).</summary>
-    private void SelectionBegin(int screenRow, int screenCol)
+    internal void SelectionBegin(int screenRow, int screenCol)
     {
         if (screenRow >= ViewportHeight) return;
         int line = _scroll + screenRow;
         if (line < 0 || line >= _lines.Count) return;
         int col = Math.Max(0, screenCol - ContentOffset);
-        _selAnchor = (line, col);
-        _selCursor = (line, col);
+        _selCursor = (line, _lines[line].LogicalColumn(col));
+        _selAnchor = _selCursor;
         _dirty = true;
     }
 
     /// <summary>Extends the in-progress selection to the current screen cell.</summary>
-    private void SelectionExtend(int screenRow, int screenCol)
+    internal void SelectionExtend(int screenRow, int screenCol)
     {
-        if (_selAnchor is null) return;
+        if (_selAnchor is null || _lines.Count == 0) return;
         // Auto-scroll when dragging past the top/bottom edge.
         if (screenRow < 0) { ScrollBy(-1); screenRow = 0; }
         else if (screenRow >= ViewportHeight) { ScrollBy(1); screenRow = ViewportHeight - 1; }
 
         int line = Math.Clamp(_scroll + screenRow, 0, Math.Max(0, _lines.Count - 1));
-        _selCursor = (line, Math.Max(0, screenCol - ContentOffset));
+        _selCursor = (line, _lines[line].LogicalColumn(Math.Max(0, screenCol - ContentOffset)));
         _dirty = true;
     }
 
@@ -92,7 +66,7 @@ public sealed partial class TerminalViewer
     }
 
     /// <summary>Extracts the currently selected text across lines.</summary>
-    private string SelectedText()
+    internal string SelectedText()
     {
         if (_selAnchor is not { } a) return "";
         var (sLine, sCol, eLine, eCol) = NormalizedSelection(a, _selCursor);
@@ -100,13 +74,15 @@ public sealed partial class TerminalViewer
         for (int line = sLine; line <= eLine && line < _lines.Count; line++)
         {
             if (line < 0) continue;
-            string text = _lines[line].PlainText;
+            var row = _lines[line];
+            string text = row.PlainText;
             // Selection endpoints are DISPLAY columns (as drawn); map them back to char offsets so
             // lines containing wide/emoji glyphs copy the text that was actually highlighted.
-            int from = line == sLine ? TextWidth.CharIndexAtColumn(text, sCol) : 0;
+            int from = line == sLine ? TextWidth.CharIndexAtColumn(text, sCol) : row.ContinuationPrefix;
             int to = line == eLine ? TextWidth.CharIndexAtColumn(text, eCol) : text.Length;
+            to = Math.Min(to, text.Length - row.TrailingDecoration);
+            if (line != sLine) sb.Append(row.JoinBefore ?? "\n");
             if (to > from) sb.Append(text, from, to - from);
-            if (line != eLine) sb.Append('\n');
         }
         return sb.ToString();
     }
@@ -145,7 +121,7 @@ public sealed partial class TerminalViewer
 /// <c>clip.exe</c> under WSL), and always also emits an OSC 52 escape (honored by Windows
 /// Terminal, WezTerm, kitty, iTerm2, foot, …; tmux-wrapped when needed) so it works over SSH too.
 /// </summary>
-internal static class Clipboard
+internal static partial class Clipboard
 {
     /// <summary>Test seam: when set, copies go here instead of the system clipboard.</summary>
     internal static Action<string>? TestSink;

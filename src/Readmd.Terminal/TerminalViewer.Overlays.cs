@@ -252,11 +252,20 @@ public sealed partial class TerminalViewer
                 (K2(EditorAction.FoldAll, EditorAction.UnfoldAll, "zM", "zR"), "fold / unfold everything"),
                 (K(EditorAction.ToggleDiagramSource, "s"), "diagram: image ↔ source"),
                 (K(EditorAction.ViewImage, "v"), "focus image (zoom, pan, n/p)"),
-                ($"{K(EditorAction.ZoomIn, "+")} {K(EditorAction.ZoomOut, "-")} {K(EditorAction.ZoomReset, "Ctrl-0")}", "zoom diagrams (Ctrl-wheel)"),
+                ($"{K(EditorAction.ZoomIn, "+")} {K(EditorAction.ZoomOut, "-")} {K(EditorAction.ZoomReset, "Ctrl-0")}", "zoom media (:zoom reset)"),
             }),
+            .. _options.UseMasrah ? new[] { ("READER", new[]
+            {
+                ("V", "colored source alongside preview"), ("i", "edit · Ctrl-S save · Esc close"),
+                ("F4", "editor: toggle full preview"),
+                OperatingSystem.IsWindows() ? ("Ctrl-V/F6", "editor: paste / image only") : ("paste", "editor: use terminal paste"),
+                ("F7", "editor: import image file"),
+                ("E", "expand code or table"), ("P", "pause / resume GIFs")
+            }) } : Array.Empty<(string, (string, string)[])>(),
             ("VIEW", new[]
             {
                 (K2(EditorAction.ToggleTheme, EditorAction.ToggleBackground, "[", "]"), "cycle theme / solid background"),
+                (K(EditorAction.ToggleWidth, "w"), "toggle width (:width 85%)"),
                 (K(EditorAction.ToggleSelectionMode, "m"), "mark mode: drag selects, y copies"),
                 (K(EditorAction.Command, ":"), "command line (:help commands)"),
                 (K(EditorAction.Slides, "Ctrl-s"), _slideMode ? "leave slides (n/p, N notes, 5gg)" : "slides: present --- sections"),
@@ -264,7 +273,8 @@ public sealed partial class TerminalViewer
             }),
             ("MOUSE", new[]
             {
-                ("wheel", "scroll (Ctrl-wheel: zoom)"),
+                ("wheel", "scroll (Ctrl: zoom images)"),
+                (":mouse off", "release; :mouse on captures"),
                 ("click", "open link (Ctrl: no confirm)"),
                 ("drag", "select text (in mark mode)"),
                 ("right-click", "copy the selection"),
@@ -617,7 +627,7 @@ public sealed partial class TerminalViewer
                 if (span.LinkId is { } id && byLink.TryGetValue(id, out var label) && drawn.Add(id))
                 {
                     bool prefixMatch = _hintTyped.Length > 0 && label.StartsWith(_hintTyped, StringComparison.OrdinalIgnoreCase);
-                    int at = Math.Max(0, col - 1);
+                    int at = Math.Max(0, line.VisualColumn(col) - 1);
                     _screen.MoveTo(row, offset + at).SetBackground(prefixMatch ? matchedBg : labelBg).SetForeground(labelFg).SetStyle(CellStyle.Bold);
                     _screen.Write(label.ToUpperInvariant());
                     _screen.Reset();
@@ -629,6 +639,10 @@ public sealed partial class TerminalViewer
                 _screen.MoveTo(row, offset).SetBackground(labelBg).SetForeground(labelFg).SetStyle(CellStyle.Bold).Write(ilabel.ToUpperInvariant());
                 _screen.Reset();
             }
+            if (line.Media is { } cells)
+                foreach (var cell in cells)
+                    if (cell.Link is { } link && byLink.TryGetValue(link, out var hint) && drawn.Add(link))
+                        _screen.MoveTo(row, offset + cell.Left).SetBackground(labelBg).SetForeground(labelFg).SetStyle(CellStyle.Bold).Write(hint.ToUpperInvariant()).Reset();
         }
     }
 
@@ -649,6 +663,15 @@ public sealed partial class TerminalViewer
         _graphicsMode = GraphicsMode.None;
         _toc = toc;
         _screen = AnsiScreen.CreateCapture(width, height);
+#if MASRAH
+        if (_options.UseMasrah)
+        {
+            _screen = new MasrahScreen(width, height) { Colors = _options.Colors, Hyperlinks = _options.Hyperlinks };
+            _solidBackground = _options.SolidBackground;
+            _graphicsMode = _options.GraphicsMode;
+            _imageLoader.AllowRemote = false;
+        }
+#endif
     }
 
     /// <summary>
@@ -757,6 +780,9 @@ public sealed partial class TerminalViewer
     internal string Frame()
     {
         TickPendingChord();
+#if MASRAH
+        RefreshDraft(force: true);
+#endif
         _screen.BeginFrame();
         Draw();
         return _screen.CaptureBuffer;
@@ -766,6 +792,9 @@ public sealed partial class TerminalViewer
     internal List<string> FrameText()
     {
         var ansi = Frame();
+#if MASRAH
+        if (_screen is MasrahScreen screen) return screen.Grid.ToPlainText().Split('\n').Take(screen.Height).ToList();
+#endif
         return AnsiText.ToRows(ansi, _screen.Width, _screen.Height);
     }
 

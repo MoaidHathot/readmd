@@ -25,6 +25,11 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
     private int _width = Math.Max(20, width);
 
     public IReadOnlyList<TerminalLink> Links => _links;
+    public bool ReaderStyle { get; init; }
+    public bool RichMedia { get; init; }
+    public int ImageRowLimit { get; init; } = 24;
+    public double ImageZoom { get; init; } = 1;
+    public double CellAspect { get; init; } = 2;
 
     private IReadOnlyList<TocEntry> _toc = [];
 
@@ -44,6 +49,11 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
         _folds.Clear();
         _openDetails.Clear();
         _abbreviationsShown.Clear();
+        _pendingDiagrams.Clear();
+        _pendingImages.Clear();
+        _pendingImageGroups.Clear();
+        _pendingHighlights.Clear();
+        _blockCounter = _nextFoldId = 0;
         _source = source;
         _detailsIndent = 0;
         _detailsDepth = 0;
@@ -259,6 +269,9 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
         // Anything the specific emitter didn't claim belongs to this block (e.g. the paragraph text
         // of a quote, a table, a rule). Nested blocks keep their own ids.
         TagBlock(start, KindOf(block), block.Line + 1, text: block is MathBlock m ? m.Lines.ToString() : null);
+        if (ReaderStyle)
+            for (int i = start; i < _lines.Count; i++)
+                if (_lines[i].SourceLine == 0 && _lines[i].Spans.Count != 0) _lines[i].SourceLine = block.Line + 1;
     }
 
     private static BlockKind KindOf(Block block) => block switch
@@ -299,7 +312,18 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
         RegisterAnchor(id, _lines.Count);
         int start = _lines.Count;
 
-        if (level <= 1)
+        if (ReaderStyle)
+        {
+            Rgb color = level switch { 1 or 2 => theme.Text, 3 => theme.H2, 4 => theme.H3, _ => theme.Muted };
+            EmitWrapped(spansFor(color, CellStyle.Bold), 0, headingId: id, sourceLine: sourceLine);
+            if (level <= 2)
+            {
+                var line = new DisplayLine { SourceLine = sourceLine };
+                line.Spans.Add(new StyledSpan(new string(level == 1 ? Glyphs.H1Rule : Glyphs.Rule, _width), theme.Rule));
+                _lines.Add(line);
+            }
+        }
+        else if (level <= 1)
         {
             // H1: a bold banner row with a colored background bar. Inline formatting (code, emphasis,
             // links) is preserved and long titles wrap instead of being clipped.
@@ -602,10 +626,11 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
                 {
                     // GitHub shows a colour swatch after `#rrggbb` / rgb() / hsl() inline code.
                     Leaf(spans, content, theme.Code, style, linkId);
-                    spans.Add(new StyledSpan(" " + Glyphs.ColorChip, chip, style, linkId));
+                    spans.Add(new StyledSpan(" ", chip, style, linkId));
+                    spans.Add(new StyledSpan(Glyphs.ColorChip, chip, style, linkId));
                     break;
                 }
-                Leaf(spans, content, theme.Code, style, linkId);
+                Leaf(spans, content, theme.Code, style, linkId, ReaderStyle ? theme.CodeBackground : null);
                 break;
             }
             case MathInline math:
@@ -627,7 +652,9 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
                         AppendLinkMarker(spans, mediaId);
                         break;
                     }
-                    if (_suppressImagePlaceholders == 0)
+                    if (_tableDepth > 0 && RichMedia)
+                        spans.Add(new StyledSpan(alt, theme.Muted, LinkId: linkId) { ImageSource = link.Url });
+                    else if (_suppressImagePlaceholders == 0)
                         spans.Add(new StyledSpan($"{Glyphs.ImagePlaceholder} {alt} ({link.Url})", theme.Muted, style | CellStyle.Italic, linkId));
                     break;
                 }
@@ -709,7 +736,9 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
                     spans.Add(new StyledSpan("\n", color, style, linkId));
                     break;
                 case HtmlFragments.TokenKind.Open when tok.Name == "img":
-                    if (_suppressImagePlaceholders == 0 && tok.Attr("src") is { Length: > 0 } src)
+                    if (_tableDepth > 0 && RichMedia && tok.Attr("src") is { Length: > 0 } source)
+                        spans.Add(new StyledSpan(tok.Attr("alt") ?? "", theme.Muted, LinkId: _html.CurrentLink ?? linkId) { ImageSource = source });
+                    else if (_suppressImagePlaceholders == 0 && tok.Attr("src") is { Length: > 0 } src)
                         spans.Add(new StyledSpan($"{Glyphs.ImagePlaceholder} {tok.Attr("alt") ?? ""} ({src})".Replace("  ", " "), theme.Muted, style | CellStyle.Italic, linkId));
                     break;
                 case HtmlFragments.TokenKind.Open when tok.Name == "abbr":
@@ -851,6 +880,15 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
     {
         if (footnote.IsBackLink) return;   // we don't render the back-reference arrows
         int n = footnote.Footnote?.Order ?? footnote.Index + 1;
+        if (ReaderStyle && linkId == null && footnote.Footnote is { } definition)
+        {
+            string preview = string.Join("\n", definition.OfType<LeafBlock>().Where(l => l.Inline != null).Select(l => GetInlineText(l.Inline!)));
+            if (preview.Length > 0)
+            {
+                linkId = _links.Count;
+                _links.Add(new TerminalLink(linkId.Value, $"#fn-{n}") { Footnote = preview });
+            }
+        }
         spans.Add(new StyledSpan(Glyphs.Superscript(n), theme.Accent, style | CellStyle.Bold, linkId));
     }
 
@@ -896,4 +934,7 @@ public sealed partial class MarkdownTerminalRenderer(TerminalTheme theme, int wi
     internal List<DisplayLine> Lines => _lines;
 }
 
-public sealed record TerminalLink(int Id, string Url);
+public sealed record TerminalLink(int Id, string Url)
+{
+    internal string? Footnote { get; init; }
+}

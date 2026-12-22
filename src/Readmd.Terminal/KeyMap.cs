@@ -28,7 +28,7 @@ public enum EditorAction
     NextFile, PrevFile,
     Bookmark, GoBookmark,
     ToggleWatch, Follow,
-    Slides,
+    Slides, ToggleWidth,
 }
 
 /// <summary>
@@ -77,8 +77,8 @@ public sealed class KeyMap
     /// <summary>The primary key bound to <paramref name="action"/> for display in help/status text, or null.</summary>
     public string? KeyFor(EditorAction action)
     {
-        var chords = ChordsFor(action);
-        return chords.Count == 0 ? null : Display(chords[0]);
+        foreach (var (chord, mapped) in _bindings) if (mapped == action) return Display(chord);
+        return null;
     }
 
     /// <summary>Like <see cref="KeyFor"/> but falls back to <paramref name="fallback"/> when unbound.</summary>
@@ -168,6 +168,7 @@ public sealed class KeyMap
         Bind(EditorAction.Rerender, "r", "ctrl+l");
         Bind(EditorAction.ToggleTheme, "[");
         Bind(EditorAction.ToggleBackground, "]");
+        Bind(EditorAction.ToggleWidth, "w");
         Bind(EditorAction.Help, "?", "f1");
         Bind(EditorAction.NextHeading, "]]");
         Bind(EditorAction.PrevHeading, "[[");
@@ -236,6 +237,7 @@ public sealed class KeyMap
             "rerender" or "refresh" or "redraw" => EditorAction.Rerender,
             "toggletheme" or "theme" => EditorAction.ToggleTheme,
             "togglebackground" or "background" => EditorAction.ToggleBackground,
+            "togglewidth" => EditorAction.ToggleWidth,
             "help" => EditorAction.Help,
             "nextheading" => EditorAction.NextHeading,
             "prevheading" => EditorAction.PrevHeading,

@@ -14,8 +14,25 @@ public sealed partial class TerminalViewer
     {
         // Focus/paste events outside a text prompt carry no command meaning.
         if (key.Kind is KeyKind.FocusIn or KeyKind.FocusOut) return;
+        if (_terminalMouse && (IsMouse(key) || key.Kind == KeyKind.MouseMove)) return;
+#if MASRAH
+        if (_editor != null) { if (key.Kind != KeyKind.MouseMove) EditorKey(key); return; }
+#endif
+        if (key.Kind == KeyKind.MouseMove)
+        {
+            if (_options.UseMasrah && _expanded == null && _preview == null && !_helpMode && !_tocMode && !_paletteMode && !_focusMode)
+                Hover(key.MouseRow, key.MouseCol);
+            return;
+        }
         if (key.Kind == KeyKind.Paste && !_searchMode && !_commandMode && !_paletteMode) return;
 
+        if (_preview != null)
+        {
+            if (key.Kind == KeyKind.MouseDragEnd) return;
+            if (key.Kind == KeyKind.Enter && FindAnchorLine(_preview.Url[1..]) is int line && line >= 0) ScrollTo(line);
+            _preview = null; _dirty = true; return;
+        }
+        if (_expanded != null) { CodeKey(key); return; }
         if (_searchMode) { HandleSearchKey(key); return; }
         if (_commandMode) { HandleCommandKey(key); return; }
         if (_paletteMode) { HandlePaletteKey(key); return; }
@@ -47,12 +64,28 @@ public sealed partial class TerminalViewer
             return;
         }
         if (_helpMode) { HandleHelpKey(key); return; }
+        bool readerShortcut = _options.UseMasrah && !_slideMode && _pendingChord.Count == 0 &&
+            key is { Kind: KeyKind.Char, Char: 'P' or 'V' or 'E' or 'i', Plain: true } &&
+            _keyMap.Resolve(key.Char) == EditorAction.None && !_keyMap.IsPrefix(key.Char.ToString());
+#if MASRAH
+        if (readerShortcut && key.Char == 'i') { BeginEditing(); return; }
+        if (readerShortcut && key.Char == 'P')
+        {
+            _animationPaused = !_animationPaused;
+            SetStatus(_animationPaused ? "Animation paused" : "Animation resumed");
+            return;
+        }
+#endif
+        if (readerShortcut && key.Char == 'V')
+        { ToggleSourcePane(); return; }
+        if (readerShortcut && key.Char == 'E' && ActiveBlock() is { Kind: BlockKind.Code or BlockKind.Table } block)
+        { ExpandCode(block); return; }
 
         // Mouse first (never part of a chord).
+        if (_options.UseMasrah && !_selectionMode && DragReader(key)) return;
         switch (key.Kind)
         {
-            case KeyKind.MouseScrollUp when key.Ctrl: ZoomDiagrams(1); return;
-            case KeyKind.MouseScrollDown when key.Ctrl: ZoomDiagrams(-1); return;
+            case KeyKind.MouseScrollUp or KeyKind.MouseScrollDown when key.Ctrl: ZoomWheel(key); return;
             case KeyKind.MouseScrollUp: ScrollBy(-_wheelLines); return;
             case KeyKind.MouseScrollDown: ScrollBy(_wheelLines); return;
             case KeyKind.MouseClick when _selectionMode: SelectionBegin(key.MouseRow, key.MouseCol); return;
@@ -176,6 +209,7 @@ public sealed partial class TerminalViewer
             case EditorAction.Rerender: Rerender(); return;
             case EditorAction.ToggleTheme: ToggleTheme(); return;
             case EditorAction.ToggleBackground: ToggleSolidBackground(); return;
+            case EditorAction.ToggleWidth: ToggleWidth(); return;
             case EditorAction.Help: OpenHelp(0); return;
             case EditorAction.NextHeading: MoveToBlock(+n, l => l.HeadingLevel > 0); return;
             case EditorAction.PrevHeading: MoveToBlock(-n, l => l.HeadingLevel > 0); return;
@@ -212,8 +246,8 @@ public sealed partial class TerminalViewer
 
     private void ClearSearchAndSelection()
     {
-        bool any = _searchHits.Count > 0 || _selAnchor is not null || _activeLinkOrdinal >= 0;
-        if (_searchHits.Count > 0) { _searchHits.Clear(); _hitLines.Clear(); _searchHitIndex = -1; _searchQuery = ""; }
+        bool any = _searchQuery.Length != 0 || _selAnchor is not null || _activeLinkOrdinal >= 0;
+        _searchHits.Clear(); _hitLines.Clear(); _searchHitIndex = -1; _searchQuery = "";
         ClearSelection();
         _activeLinkOrdinal = -1;
         if (any) _dirty = true;

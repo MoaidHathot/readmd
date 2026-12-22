@@ -7,44 +7,76 @@ public sealed partial class TerminalViewer
 {
     // ---------------- command line ----------------
     private bool _commandMode;
-    private string _commandText = "";
+    private readonly CommandLineEdit _command = new();
+    private string _historyDraft = "";
     private readonly List<string> _commandHistory = [];
     private int _commandHistoryIndex = -1;
 
     private void EnterCommandMode(string initial = "")
     {
         _commandMode = true;
-        _commandText = initial;
+        _command.Set(initial);
+        _historyDraft = "";
+        ResetSuggestions();
         _commandHistoryIndex = -1;
         _dirty = true;
     }
 
     private void HandleCommandKey(KeyEvent key)
     {
-        if (key.Kind == KeyKind.Escape) { _commandMode = false; _dirty = true; return; }
+        _dirty = true;
+        if (key.Kind == KeyKind.Escape) { _commandMode = false; return; }
+        if (key.Kind == KeyKind.MouseClick)
+        {
+            if (key.MouseRow == ViewportHeight)
+            {
+                var start = _command.VisibleStart(_screen.Width - 2);
+                _command.Move(start + TextWidth.CharIndexAtColumn(_command.Text[start..], key.MouseCol - 2), key.Shift);
+                ResetSuggestions();
+            }
+            else if (key.MouseRow >= _suggestionTop && key.MouseRow < ViewportHeight)
+                AcceptSuggestion(_suggestionFirst + key.MouseRow - _suggestionTop);
+            return;
+        }
         if (key.Kind == KeyKind.Enter)
         {
+            if (_selectedSuggestion >= 0) { AcceptSuggestion(_selectedSuggestion); return; }
             _commandMode = false; _dirty = true;
-            var cmd = _commandText.Trim();
+            var cmd = _command.Text.Trim();
             if (cmd.Length > 0 && (_commandHistory.Count == 0 || _commandHistory[^1] != cmd)) _commandHistory.Add(cmd);
             RunCommand(cmd);
             return;
         }
-        if (key.Kind == KeyKind.Backspace)
+        if (key.Kind == KeyKind.Backspace && _command.Text.Length == 0) { _commandMode = false; return; }
+        if (key.Kind == KeyKind.Tab)
         {
-            if (_commandText.Length > 0) _commandText = _commandText[..^1]; else _commandMode = false;
-            _dirty = true; return;
+            var choices = Suggestions();
+            if (choices.Count != 0) AcceptSuggestion(_selectedSuggestion >= 0 ? _selectedSuggestion : key.Shift ? choices.Count - 1 : 0);
+            return;
         }
-        if (key.Kind is KeyKind.Up or KeyKind.Down && _commandHistory.Count > 0)
+        bool history = key.Kind == KeyKind.Char && key.Ctrl && key.Char is 'p' or 'n';
+        if (history || key.Kind is KeyKind.Up or KeyKind.Down or KeyKind.MouseScrollUp or KeyKind.MouseScrollDown)
         {
+            bool up = key.Kind is KeyKind.Up or KeyKind.MouseScrollUp || key.Char == 'p';
+            var choices = Suggestions();
+            if (!history && _commandHistoryIndex == -1 && choices.Count > 0 &&
+                (_command.Text.Length != 0 || !up || _selectedSuggestion >= 0 || _commandHistory.Count == 0))
+            {
+                _selectedSuggestion = _selectedSuggestion < 0 ? (up ? choices.Count - 1 : 0) :
+                    (_selectedSuggestion + (up ? -1 : 1) + choices.Count) % choices.Count;
+                return;
+            }
+            if (_commandHistory.Count == 0) return;
+            if (_commandHistoryIndex < 0) _historyDraft = _command.Text;
             if (_commandHistoryIndex < 0) _commandHistoryIndex = _commandHistory.Count;
-            _commandHistoryIndex = Math.Clamp(_commandHistoryIndex + (key.Kind == KeyKind.Up ? -1 : 1), 0, _commandHistory.Count);
-            _commandText = _commandHistoryIndex < _commandHistory.Count ? _commandHistory[_commandHistoryIndex] : "";
-            _dirty = true; return;
+            _commandHistoryIndex = Math.Clamp(_commandHistoryIndex + (up ? -1 : 1), 0, _commandHistory.Count);
+            _command.Set(_commandHistoryIndex < _commandHistory.Count ? _commandHistory[_commandHistoryIndex] : _historyDraft);
+            ResetSuggestions(); return;
         }
-        if (key.Kind == KeyKind.Tab) { _commandText = CompleteCommand(_commandText); _dirty = true; return; }
-        if (key.Kind == KeyKind.Paste && key.Text is { } t) { _commandText += t.Split('\n')[0].TrimEnd('\r'); _dirty = true; return; }
-        if (key.Kind == KeyKind.Char && !key.Ctrl && !key.Alt && !char.IsControl(key.Char)) { _commandText += key.Text ?? key.Char.ToString(); _dirty = true; }
+        if (IsMouse(key)) return;
+        _command.Handle(key);
+        _commandHistoryIndex = -1;
+        ResetSuggestions();
     }
 
     /// <summary>One <c>:</c> command: its canonical name, aliases, argument syntax, description and help group.</summary>
@@ -67,7 +99,7 @@ public sealed partial class TerminalViewer
         new("marks", [], "", "list the bookmarks", "NAVIGATE"),
         new("nohlsearch", ["noh"], "", "clear search highlights & selection", "NAVIGATE"),
 
-        new("edit", ["e", "open", "o"], "<file[#sec] | url>", "open a file (relative) or a URL", "FILES"),
+        new("edit", ["e", "open", "o"], "[file[#sec] | url]", "open file, or edit current (Masrah)", "FILES"),
         new("reload", ["r"], "", "re-read the document from disk", "FILES"),
         new("watch", [], "", "resume live reload", "FILES"),
         new("nowatch", [], "", "pause live reload", "FILES"),
@@ -81,11 +113,13 @@ public sealed partial class TerminalViewer
         new("unfoldall", ["zr"], "", "unfold everything", "BLOCKS"),
         new("copy", ["yank", "y"], "[all]", "copy the top block (all: document)", "BLOCKS"),
         new("source", ["s"], "", "diagram: toggle image ↔ source", "BLOCKS"),
-        new("zoom", [], "[level]", "zoom diagrams to a level (none: reset)", "BLOCKS"),
+        new("zoom", [], "[level|reset]", "zoom inline pictures and diagrams", "BLOCKS"),
+        new("mouse", [], "[on|off]", "off: give mouse and wheel back to terminal", "VIEW"),
 
         new("theme", [], "[name]", "switch theme (no name: cycle)", "VIEW"),
         new("graphics", [], "<mode>", "sixel, kitty, iterm2, half-block, none", "VIEW"),
-        new("width", [], "<columns | 0>", "reading width in columns (0 = full)", "VIEW"),
+        new("width", [], "[auto|full|N|N%|reset]", "inspect or set page width (0 = full)", "VIEW"),
+        new("image-rows", [], "[auto|N]", "inspect or cap inline image height", "VIEW"),
         new("ascii", [], "[on | off]", "ASCII glyphs instead of box drawing", "VIEW"),
         new("set", [], "<option>[=value]", "theme, graphics, width, ascii, wheel, bg", "VIEW"),
 
@@ -138,6 +172,9 @@ public sealed partial class TerminalViewer
         {
             case "quit": _running = false; return;
             case "edit":
+#if MASRAH
+                if (_options.UseMasrah && arg.Length == 0) { BeginEditing(); return; }
+#endif
                 if (arg.Length == 0) { SetStatus("Usage: :e <file[#section] or url>"); return; }
                 OpenTarget(arg);
                 return;
@@ -158,13 +195,22 @@ public sealed partial class TerminalViewer
             case "theme": SetTheme(arg); return;
             case "graphics": SetGraphics(arg); return;
             case "width": SetWidth(arg); return;
+            case "image-rows": SetImageRows(arg); return;
             case "ascii": SetAscii(arg is "" or "on" or "true" or "1"); return;
             case "bookmark": if (arg.Length == 1) SetBookmark(arg[0]); else SetStatus("Usage: :mark a"); return;
             case "marks": ListBookmarks(); return;
             case "goto": if (int.TryParse(arg, out var n)) GoToSourceLine(n); else if (arg.Length == 1) GoBookmark(arg[0]); else SetStatus("Usage: :goto <line|mark>"); return;
             case "browser": OpenInBrowser(); return;
             case "source": ToggleDiagramSource(); return;
-            case "zoom": if (int.TryParse(arg, out var z)) { ZoomDiagrams(z - _diagramZoom); } else ResetZoom(); return;
+            case "zoom":
+                if (arg is "" or "reset" or "0") ResetZoom();
+                else if (int.TryParse(arg, out var z)) ZoomDiagrams(Math.Clamp(z, -12, 18) - _diagramZoom);
+                else SetStatus("Usage: :zoom <level> or :zoom reset");
+                return;
+            case "mouse":
+                if (arg is "off" or "on") SetTerminalMouse(arg == "off");
+                else SetStatus($"Mouse: {(_terminalMouse ? "terminal" : "reader")} · :mouse off / :mouse on");
+                return;
             case "slides": if (arg is "off" or "0") { if (_slideMode) ExitSlides(); } else if (arg is "on" or "1") { if (!_slideMode) EnterSlides(); } else ToggleSlides(); return;
             case "slide": if (!_slideMode) EnterSlides(); if (int.TryParse(arg, out var sn)) GoToSlide(sn); return;
             case "notes": if (_slideMode) { _showNotes = !_showNotes; _dirty = true; } else SetStatus("Notes are shown in slide mode (:slides)"); return;
@@ -179,6 +225,7 @@ public sealed partial class TerminalViewer
                     case "theme": SetTheme(value); return;
                     case "graphics": SetGraphics(value); return;
                     case "width" or "maxwidth": SetWidth(value); return;
+                    case "image-rows" or "maximagerows": SetImageRows(value); return;
                     case "ascii": SetAscii(value is "" or "on" or "true" or "1"); return;
                     case "wheel" or "wheellines": if (int.TryParse(value, out var wl)) { _wheelLines = Math.Clamp(wl, 1, 20); SetStatus($"wheelLines={_wheelLines}"); } return;
                     case "background" or "bg": if ((value is "solid") != _solidBackground) ToggleSolidBackground(); return;
@@ -208,7 +255,7 @@ public sealed partial class TerminalViewer
         {
             int sl = _lines[i].SourceLine;
             if (sl <= 0) continue;
-            if (sl >= sourceLine) { best = i; break; }
+            if (sl >= sourceLine || _lines[i].JoinedSource?.Line == sourceLine) { best = i; break; }
             best = i;
         }
         if (best < 0) { SetStatus("No such line"); return; }
@@ -273,28 +320,87 @@ public sealed partial class TerminalViewer
         lock (_stateLock)
         {
             _graphicsMode = parsed.Value;
+            _revision++;
+            _diagramRequested.Clear();
             ClearDiagramCaches();
-            foreach (var (key, result) in _diagramResults)
-                if (result.Status == DiagramStatus.Ready) ReserveDiagramRows(key, result);
+            _graphicsAutoDisabled = true;
+            Relayout();
             _forceHardClear = true;
             _dirty = true;
         }
+        KickoffDiagramRenders();
         SetStatus("Graphics: " + parsed.Value, 1.5);
     }
 
-    private int _maxWidthOverride = -1;
+    private bool _graphicsAutoDisabled;
+    private bool _terminalMouse;
+
+    private void SetTerminalMouse(bool terminal)
+    {
+        if (_terminalMouse != terminal)
+        {
+            _terminalMouse = terminal;
+            _scrollGrab = null; _draggingSource = false; _hoverLink = -1;
+            if (terminal && _selectionMode) { _selectionMode = false; ClearSelection(); }
+            if (_watcher != null)
+            {
+                KeyReader.SetMouseCapture(!terminal);
+                if (terminal) _screen.WriteControlNow("\e[?1007s\e[?1007l\e[?1003l\e[?1002l\e[?1000l\e[?1006l");
+                else
+                {
+                    _screen.WriteControlNow("\e[?1007r");
+                    if (!OperatingSystem.IsWindows()) _screen.WriteControlNow("\e[?1000h\e[?1002h\e[?1006h" + (_options.UseMasrah ? "\e[?1003h" : ""));
+                }
+            }
+        }
+        SetStatus(terminal ? "Mouse released to terminal · :mouse on restores viewer controls" : "Reader mouse controls enabled");
+    }
+
+    private ReadingWidth? _widthOverride, _previousWidth;
+    private int? _imageRowsOverride;
+
+    private void ToggleWidth()
+    {
+        if (_previousWidth is { } restore)
+        {
+            _widthOverride = restore;
+            _previousWidth = null;
+        }
+        else
+        {
+            _previousWidth = WidthPolicy;
+            _widthOverride = WidthPolicy == ReadingWidth.Auto || ContentWidth == AvailableWidth
+                ? ReadingWidth.Columns(Math.Clamp(AvailableWidth * 4 / 5, 20, 100)) : ReadingWidth.Full;
+        }
+        ReflowForResize();
+        SetWidth("");
+    }
 
     private void SetWidth(string value)
     {
-        if (!int.TryParse(value, out var w) || (w != 0 && w < 20)) { SetStatus("Usage: :width <columns> (0 = full)"); return; }
-        lock (_stateLock)
+        if (value.Length != 0)
         {
-            _maxWidthOverride = w;
-            ClearDiagramCaches();
-            _forceHardClear = true;
-            Relayout();
+            if (value.Equals("reset", StringComparison.OrdinalIgnoreCase)) _widthOverride = null;
+            else if (ReadingWidth.TryParse(value, out var width)) _widthOverride = width;
+            else { SetStatus("Width: " + ReadingWidth.Help + ", or reset"); return; }
+            _previousWidth = null;
+            ReflowForResize();
         }
-        SetStatus(w == 0 ? "Width: full" : $"Width: {w}", 1.5);
+        SetStatus($"Width: {WidthPolicy} · {ContentWidth}/{AvailableWidth} columns", 2.5);
+    }
+
+    private void SetImageRows(string value)
+    {
+        if (value.Length != 0)
+        {
+            if (value.Equals("auto", StringComparison.OrdinalIgnoreCase)) _imageRowsOverride = 0;
+            else if (int.TryParse(value, out int rows) && rows is >= 0 and <= 128) _imageRowsOverride = rows;
+            else { SetStatus("Usage: :image-rows auto or 1–128"); return; }
+            _diagramZoom = 0;
+            _wheelRemainder = 0;
+            ReflowForResize();
+        }
+        SetStatus($"Image height: {ImageRows} rows" + ((_imageRowsOverride ?? _options.MaxImageRows) == 0 ? " (auto)" : ""));
     }
 
     private void SetAscii(bool on)
@@ -354,9 +460,7 @@ public sealed partial class TerminalViewer
         lock (_stateLock)
         {
             _sidebar = !_sidebar;
-            ClearDiagramCaches();
-            _forceHardClear = true;
-            Relayout();
+            ReflowForResize();
         }
         SetStatus(_sidebar ? "Sidebar on (T to hide, click an entry to jump)" : "Sidebar off", 2);
     }

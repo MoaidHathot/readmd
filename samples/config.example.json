@@ -9,7 +9,8 @@
   "theme": "ink",                           // built-in name, "auto", or a custom theme below
   "themeCycle": ["ink", "dark", "light", "solarized-light"],   // what the [ key cycles through
   "background": "terminal",                 // "solid" paints the theme background
-  "maxWidth": 110,                          // centre content at 110 columns (0 = full width)
+  "maxWidth": "90%",                        // or "auto", 0 (full) or a cap such as 160
+  "maxImageRows": 0,                        // adapt to the viewport (1–128 for a fixed ceiling)
   "lineNumbers": true,
   "tabSize": 4,
   "smartPunctuation": false,

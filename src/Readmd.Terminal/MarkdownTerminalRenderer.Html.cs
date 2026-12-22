@@ -257,7 +257,12 @@ public sealed partial class MarkdownTerminalRenderer
                 {
                     var src = tok.Attr("src");
                     if (string.IsNullOrEmpty(src)) return;
-                    if (_cell is not null) { r.Leaf(_cell, $"{Glyphs.ImagePlaceholder} {tok.Attr("alt") ?? ""}".TrimEnd(), Theme.Muted, CellStyle.Italic, null); return; }
+                    if (_cell is not null)
+                    {
+                        if (r.RichMedia) _cell.Add(new StyledSpan(tok.Attr("alt") ?? "", Theme.Muted, LinkId: r._html.CurrentLink) { ImageSource = src });
+                        else r.Leaf(_cell, $"{Glyphs.ImagePlaceholder} {tok.Attr("alt") ?? ""}".TrimEnd(), Theme.Muted, CellStyle.Italic, null);
+                        return;
+                    }
                     // Text already buffered goes out first so the image lands where it was written.
                     if (_para.Any(s => s.Text.Trim().Length > 0)) FlushParagraphKeepingAlignment();
                     if (_inPicture) { _paraImages.Add((PickPictureSource(src), tok.Attr("alt") ?? "", r._html.CurrentLink is { } l ? r._links[l].Url : null)); _inPicture = false; _pictureSources.Clear(); return; }

@@ -105,6 +105,7 @@ public static class ConfigValidator
             issues.Add(new Issue(Severity.Error, "color", $"'{col}' is not one of: auto, always, truecolor, 256, 16, never"));
 
         if (c.MaxWidth is { } mw && mw != 0 && mw < 20) issues.Add(new Issue(Severity.Error, "maxWidth", "must be 0 (full width) or at least 20"));
+        if (c.MaxImageRows is < 0 or > 128) issues.Add(new Issue(Severity.Error, "maxImageRows", "must be 0 (automatic) or 1–128"));
         if (c.TabSize is { } ts && ts is < 1 or > 16) issues.Add(new Issue(Severity.Error, "tabSize", "must be between 1 and 16"));
         if (c.WheelLines is { } wl && wl is < 1 or > 20) issues.Add(new Issue(Severity.Error, "wheelLines", "must be between 1 and 20"));
         if (c.KrokiUrl is { } k && (!Uri.TryCreate(k, UriKind.Absolute, out var ku) || ku.Scheme is not ("http" or "https")))

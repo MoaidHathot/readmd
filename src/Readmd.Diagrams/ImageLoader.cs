@@ -13,12 +13,14 @@ namespace Readmd.Diagrams;
 public sealed class ImageLoader : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, DiagramResult> _cache = new();
-    private readonly ConcurrentDictionary<string, Task<DiagramResult>> _inflight = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<DiagramResult>>> _inflight = new();
+    private readonly SemaphoreSlim _decoders = new(4);
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly string _rootDirectory;
 
     /// <summary>Fetch http(s) images. When false (offline mode) remote images report a short notice instead.</summary>
     public bool AllowRemote { get; set; } = true;
+    public bool PreserveAnimation { get; init; }
 
     /// <summary>Largest remote image that will be downloaded (bytes); larger ones are refused.</summary>
     public long MaxRemoteBytes { get; set; } = 10 * 1024 * 1024;
@@ -31,15 +33,38 @@ public sealed class ImageLoader : IAsyncDisposable
 
     public static string KeyFor(string url) => "img-" + Hashing.Sha256Hex(url)[..16];
 
-    public DiagramResult? TryGet(string key) => _cache.TryGetValue(key, out var r) ? r : null;
+    public DiagramResult? TryGet(string key) => _cache.Values.FirstOrDefault(result => result.Key == key);
+
+    private async Task<DiagramResult> Once(string cacheKey, Func<Task<DiagramResult>> factory)
+    {
+        if (_cache.TryGetValue(cacheKey, out var cached)) return cached;
+        var pending = _inflight.GetOrAdd(cacheKey, _ => new Lazy<Task<DiagramResult>>(factory));
+        try
+        {
+            var result = await pending.Value;
+            if (result.Status == DiagramStatus.Ready)
+            {
+                if (_cache.Count >= 64) _cache.Clear();
+                _cache[cacheKey] = result;
+            }
+            return result;
+        }
+        finally { _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<DiagramResult>>>(cacheKey, pending)); }
+    }
+
+    private string CacheKey(string url, string file)
+    {
+        if (IsRemote(url)) return $"{AllowRemote}:{url}";
+        // Identical relative URLs in sibling articles can refer to completely different files.
+        var path = ResolveLocal(url, file);
+        return path == null ? file + "\n" + url : path + "\n" + File.GetLastWriteTimeUtc(path).Ticks + "\n" + url;
+    }
 
     /// <summary>Loads (or returns cached) an image for the given markdown URL relative to a doc path.</summary>
     public Task<DiagramResult> LoadAsync(string url, string currentFileAbsolutePath, CancellationToken ct = default)
     {
         var key = KeyFor(url);
-        if (_cache.TryGetValue(key, out var cached) && cached.Status == DiagramStatus.Ready)
-            return Task.FromResult(cached);
-        return _inflight.GetOrAdd(key, _ => LoadUncachedAsync(key, url, currentFileAbsolutePath, ct));
+        return Once(CacheKey(url, currentFileAbsolutePath), () => LoadUncachedAsync(key, url, currentFileAbsolutePath, ct));
     }
 
     /// <summary>
@@ -48,9 +73,8 @@ public sealed class ImageLoader : IAsyncDisposable
     /// </summary>
     public Task<DiagramResult> LoadGroupAsync(string groupKey, IReadOnlyList<string> urls, string currentFile, CancellationToken ct = default)
     {
-        if (_cache.TryGetValue(groupKey, out var cached) && cached.Status == DiagramStatus.Ready)
-            return Task.FromResult(cached);
-        return _inflight.GetOrAdd(groupKey, _ => LoadGroupUncachedAsync(groupKey, urls, currentFile, ct));
+        return Once(groupKey + string.Join('\n', urls.Select(u => CacheKey(u, currentFile))),
+            () => LoadGroupUncachedAsync(groupKey, urls, currentFile, ct));
     }
 
     private async Task<DiagramResult> LoadGroupUncachedAsync(string groupKey, IReadOnlyList<string> urls, string currentFile, CancellationToken ct)
@@ -115,23 +139,17 @@ public sealed class ImageLoader : IAsyncDisposable
             using var img = SKImage.FromBitmap(canvas2);
             using var data = img.Encode(SKEncodedImageFormat.Png, 100);
             var result = new DiagramResult(groupKey, DiagramStatus.Ready, data.ToArray(), null, totalW, targetH, null);
-            _cache[groupKey] = result;
             return result;
         }
         catch (Exception ex)
         {
-            var fail = DiagramResult.Fail(groupKey, "Image group failed: " + ex.Message);
-            _cache[groupKey] = fail;
-            return fail;
-        }
-        finally
-        {
-            _inflight.TryRemove(groupKey, out _);
+            return DiagramResult.Fail(groupKey, "Image group failed: " + ex.Message);
         }
     }
 
     private async Task<DiagramResult> LoadUncachedAsync(string key, string url, string currentFile, CancellationToken ct)
     {
+        await _decoders.WaitAsync(ct);
         try
         {
             byte[] raw;
@@ -170,8 +188,11 @@ public sealed class ImageLoader : IAsyncDisposable
             var (png, w, h, svg) = isSvg ? RasterizeSvg(raw) : DecodeRaster(raw);
             var result = png is null
                 ? DiagramResult.Fail(key, "Could not decode image")
-                : new DiagramResult(key, DiagramStatus.Ready, png, svg, w, h, null);
-            _cache[key] = result;
+                : new DiagramResult(key, DiagramStatus.Ready, png, svg, w, h, null)
+                {
+                    AnimatedGif = PreserveAnimation && raw.Length <= MaxRemoteBytes && raw.AsSpan().StartsWith("GIF89a"u8)
+                        && (long)w * h <= 4_000_000 ? raw : null
+                };
             return result;
         }
         catch (Exception ex)
@@ -182,13 +203,15 @@ public sealed class ImageLoader : IAsyncDisposable
         }
         finally
         {
-            _inflight.TryRemove(key, out _);
+            _decoders.Release();
         }
     }
 
     private static (byte[]? Png, int W, int H, string? Svg) DecodeRaster(byte[] raw)
     {
-        using var bmp = SKBitmap.Decode(raw);
+        using var codec = SKCodec.Create(new SKMemoryStream(raw));
+        if (codec == null || (long)codec.Info.Width * codec.Info.Height > 32_000_000) return (null, 0, 0, null);
+        using var bmp = SKBitmap.Decode(codec);
         if (bmp is null) return (null, 0, 0, null);
         using var img = SKImage.FromBitmap(bmp);
         using var data = img.Encode(SKEncodedImageFormat.Png, 100);
@@ -204,6 +227,7 @@ public sealed class ImageLoader : IAsyncDisposable
         const float scale = 2f; // crisp on high-DPI
         int w = Math.Max(1, (int)(rect.Width * scale));
         int h = Math.Max(1, (int)(rect.Height * scale));
+        if ((long)w * h > 32_000_000) return (null, 0, 0, null);
         using var bmp = new SKBitmap(w, h);
         using (var canvas = new SKCanvas(bmp))
         {
@@ -230,8 +254,8 @@ public sealed class ImageLoader : IAsyncDisposable
             var rootWithSep = _rootDirectory.EndsWith(Path.DirectorySeparatorChar)
                 ? _rootDirectory
                 : _rootDirectory + Path.DirectorySeparatorChar;
-            bool inside = string.Equals(full, _rootDirectory, StringComparison.OrdinalIgnoreCase)
-                          || full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            bool inside = string.Equals(full, _rootDirectory, comparison) || full.StartsWith(rootWithSep, comparison);
             if (!inside) return null;
             return File.Exists(full) ? full : null;
         }

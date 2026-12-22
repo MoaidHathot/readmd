@@ -149,7 +149,8 @@ internal static class ConfigCommands
         sb.AppendLine("  // \"background\": \"terminal\",                   // or \"solid\"");
         sb.AppendLine();
         sb.AppendLine("  // Rendering");
-        sb.AppendLine("  // \"maxWidth\": 100,          // centre content at this width (0 = full width)");
+        sb.AppendLine("  // \"maxWidth\": \"auto\",       // auto, full (0), \"85%\" or a cap in columns, e.g. 160");
+        sb.AppendLine("  // \"maxImageRows\": 0,        // automatic, or cap inline images at 1–128 rows");
         sb.AppendLine("  // \"lineNumbers\": true,");
         sb.AppendLine("  // \"tabSize\": 4,");
         sb.AppendLine("  // \"smartPunctuation\": false,");

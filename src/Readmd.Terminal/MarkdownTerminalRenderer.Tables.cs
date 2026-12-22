@@ -27,6 +27,7 @@ public sealed partial class MarkdownTerminalRenderer
         // Collect styled spans per row/column.
         var styleRows = new List<List<List<StyledSpan>>>();
         var headerRows = new List<bool>();
+        var sourceRows = ReaderStyle ? new List<int>() : null;
         foreach (var rowObj in table)
         {
             if (rowObj is not TableRow row) continue;
@@ -40,9 +41,10 @@ public sealed partial class MarkdownTerminalRenderer
             }
             styleRows.Add(styled);
             headerRows.Add(row.IsHeader);
+            sourceRows?.Add(row.Line + 1);
         }
         if (styleRows.Count == 0) return;
-        EmitTable(styleRows, headerRows, aligns, indent);
+        EmitTable(styleRows, headerRows, aligns, indent, sourceRows);
     }
 
     /// <summary>
@@ -51,10 +53,18 @@ public sealed partial class MarkdownTerminalRenderer
     /// narrow terminal — it falls back to a <em>stacked</em> layout, one "header: value" card per
     /// row, so nothing is clipped off the right edge.
     /// </summary>
-    internal void EmitTable(List<List<List<StyledSpan>>> styleRows, List<bool> headerRows, List<TableColumnAlign?> aligns, int indent)
+    internal void EmitTable(List<List<List<StyledSpan>>> styleRows, List<bool> headerRows, List<TableColumnAlign?> aligns, int indent, List<int>? sourceRows = null)
     {
         int colCount = styleRows.Max(r => r.Count);
         if (colCount == 0) return;
+#if MASRAH
+        if (ReaderStyle)
+        {
+            EmitReaderTable(styleRows, headerRows, aligns, indent, sourceRows: sourceRows);
+            AddBlank();
+            return;
+        }
+#endif
         var widths = new int[colCount];
         foreach (var r in styleRows)
             for (int c = 0; c < r.Count; c++)

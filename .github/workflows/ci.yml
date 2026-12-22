@@ -5,44 +5,53 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
 jobs:
   build-test:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
       - name: Setup Node (for mermaid-cli)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
+          package-manager-cache: false
 
-      - name: Install mermaid-cli
-        run: npm install -g @mermaid-js/mermaid-cli
-
-      # mermaid-cli (Puppeteer) needs a Chrome headless-shell binary; the global npm install doesn't
-      # fetch one. Install it with mermaid-cli's OWN bundled Puppeteer into Puppeteer's default cache
-      # (~/.cache/puppeteer), which the same bundled Puppeteer reads at runtime - so the browser
-      # buildId and location match exactly what mmdc uses (a separate `npx puppeteer` can resolve a
-      # different build/cache). This makes the mermaid regression tests run on CI; if anything still
-      # goes wrong they skip (see DiagramRenderingRegressionTests) rather than failing the build.
-      - name: Install Puppeteer browser for mermaid-cli
-        shell: bash
+      # Install through Puppeteer's own CLI. Its internal JS paths vary across versions.
+      - name: Install mermaid-cli and its matching browser
+        shell: pwsh
         run: |
-          MMDC_DIR="$(npm root -g)/@mermaid-js/mermaid-cli"
-          node "$MMDC_DIR/node_modules/puppeteer/lib/cjs/puppeteer/node/cli.js" \
-            browsers install chrome-headless-shell
+          $tools = Join-Path $env:RUNNER_TEMP 'readmd-tools'
+          $env:PUPPETEER_SKIP_DOWNLOAD = 'true'
+          npm install --prefix $tools --no-audit --no-fund '@mermaid-js/mermaid-cli@12.0.0'
+          if ($LASTEXITCODE) { throw 'Mermaid installation failed' }
+          Remove-Item Env:PUPPETEER_SKIP_DOWNLOAD
+          $bin = Join-Path $tools 'node_modules/.bin'
+          $bin >> $env:GITHUB_PATH
+          & (Join-Path $bin $(if ($IsWindows) { 'puppeteer.cmd' } else { 'puppeteer' })) browsers install chrome-headless-shell
 
       # GitHub's Ubuntu runners (23.10+) restrict unprivileged user namespaces via AppArmor, which
       # makes Chromium's sandbox abort with "No usable sandbox!" - so mmdc can't launch its browser.
@@ -52,32 +61,55 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Restore
-        run: dotnet restore Readmd.slnx
-
-      - name: Build
-        run: dotnet build Readmd.slnx --configuration Release --no-restore
-
-      - name: Test
-        run: dotnet test tests/Readmd.Tests/Readmd.Tests.csproj --configuration Release --no-build --verbosity normal
+      - name: Build classic
+        run: dotnet build Readmd.slnx -c Release
+      - name: Test classic
+        run: dotnet test Readmd.slnx -c Release --no-build
+      - name: Build the release configuration with both readers
+        run: dotnet build Readmd.slnx -c Release -p:WithMasrah=true
+      - name: Test the release configuration
+        run: dotnet test Readmd.slnx -c Release -p:WithMasrah=true --no-build
+      - name: Test Windows clipboard paste on the disposable runner
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $bitmap = [Drawing.Bitmap]::new(73, 41)
+          try {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try { $graphics.Clear([Drawing.Color]::Turquoise) } finally { $graphics.Dispose() }
+            $data = [Windows.Forms.DataObject]::new()
+            $data.SetImage($bitmap)
+            $data.SetText('fixture.png')
+            [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+            $env:READMD_CLIPBOARD_FIXTURE = 'hosted-windows'
+            dotnet test Readmd.slnx -c Release -p:WithMasrah=true --no-build --filter 'FullyQualifiedName~HostedWindowsClipboard' --logger 'console;verbosity=normal'
+            if ($LASTEXITCODE) { throw 'Windows clipboard test failed' }
+          } finally {
+            [Windows.Forms.Clipboard]::Clear()
+            $bitmap.Dispose()
+          }
 
   pack:
-    name: Pack tool
+    name: Pack and install the tool
     runs-on: ubuntu-latest
     needs: build-test
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-
       - name: Pack
-        run: dotnet pack src/Readmd.Cli/Readmd.Cli.csproj --configuration Release -o artifacts/nupkg
-
-      - name: Upload package artifact
-        uses: actions/upload-artifact@v4
+        run: dotnet pack src/Readmd.Cli/Readmd.Cli.csproj -c Release -p:WithMasrah=true -o artifacts/nupkg
+      - name: Test the exact tool archive
+        shell: pwsh
+        run: ./packaging/test-tool.ps1 -Feed artifacts/nupkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: readmd-nupkg
+          name: dist-nupkg
           path: artifacts/nupkg/*.nupkg
+          if-no-files-found: error
+          compression-level: 0

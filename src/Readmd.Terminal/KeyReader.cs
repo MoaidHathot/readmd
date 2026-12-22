@@ -12,6 +12,7 @@ namespace Readmd.Terminal;
 /// </summary>
 internal static class KeyReader
 {
+    internal static volatile bool TrackHover;
     /// <summary>
     /// The terminal's text-area pixel size, captured from a CSI 14t report if one arrives. Null
     /// until reported. Dividing by the current rows/cols yields the per-cell pixel size.
@@ -20,6 +21,34 @@ internal static class KeyReader
 
     /// <summary>The terminal's cell pixel size, captured from a CSI 16t report (CSI 6;h;w t). Null until reported.</summary>
     public static (int WidthPx, int HeightPx)? CellPixelSize { get; private set; }
+    private static readonly object GeometryGate = new();
+    internal static void ResetGeometry()
+    {
+        lock (GeometryGate) { WindowPixelSize = null; CellPixelSize = null; }
+    }
+
+    internal static (int W, int H)? Geometry(int columns, int rows)
+    {
+        lock (GeometryGate)
+        {
+            var size = CellPixelSize;
+            if (!size.HasValue && WindowPixelSize is { } pixels && columns > 0 && rows > 0)
+                size = (pixels.WidthPx / columns, pixels.HeightPx / rows);
+            return size is { WidthPx: >= 1 and <= 64, HeightPx: >= 1 and <= 128 } ? size : null;
+        }
+    }
+
+    // xterm.js and other hosts can use fractional font advances. CSI 16 t rounds a
+    // single cell, whereas CSI 14 t measures the entire text grid. Ignore stale reports.
+    internal static (double Width, double Height) PixelPitch(int columns, int rows, int cw, int ch)
+    {
+        lock (GeometryGate)
+        {
+            if (WindowPixelSize is not { } size || columns < 1 || rows < 1) return (cw, ch);
+            double w = (double)size.WidthPx / columns, h = (double)size.HeightPx / rows;
+            return (w >= 1 && Math.Abs(w - cw) <= .501 ? w : cw, h >= 1 && Math.Abs(h - ch) <= .501 ? h : ch);
+        }
+    }
 
     /// <summary>
     /// Raw terminal replies that aren't keys (DA1, XTVERSION, OSC colour replies, kitty graphics
@@ -38,7 +67,7 @@ internal static class KeyReader
             int.TryParse(m.Groups[2].Value, out int w) &&
             w > 0 && h > 0)
         {
-            WindowPixelSize = (w, h);
+            lock (GeometryGate) WindowPixelSize = (w, h);
         }
         // CSI 6 ; height ; width t  — cell size in pixels (reply to CSI 16 t).
         var c = System.Text.RegularExpressions.Regex.Match(seq, @"\[6;(\d+);(\d+)t");
@@ -47,7 +76,7 @@ internal static class KeyReader
             int.TryParse(c.Groups[2].Value, out int cw) &&
             cw > 0 && ch > 0)
         {
-            CellPixelSize = (cw, ch);
+            lock (GeometryGate) CellPixelSize = (cw, ch);
         }
         ReportReceived?.Invoke(seq);
     }
@@ -136,6 +165,8 @@ internal static class KeyReader
                 // Keep a possible partial terminator at the tail; consume the rest as paste text.
                 int keep = Math.Min(b.Count, PasteEnd.Length - 1);
                 int take = b.Count - keep;
+                // A partial paste terminator and a partial UTF-8 scalar can share a read.
+                while (take > 0 && (b[take] & 0xc0) == 0x80) take--;
                 if (take <= 0) return 0;
                 state.Paste.Append(Encoding.UTF8.GetString(b.ToArray(), 0, take));
                 return take;
@@ -198,6 +229,7 @@ internal static class KeyReader
         }
 
         // ESC followed by a normal byte in the same read: xterm "meta" encoding of Alt+key.
+        if (c1 is 0x7f or 0x08) { ev = new KeyEvent(KeyKind.Backspace, Alt: true); return 2; }
         if (c1 >= 0x20 && c1 < 0x7f)
         {
             ev = new KeyEvent(KeyKind.Char, (char)c1, Alt: true);
@@ -343,6 +375,16 @@ internal static class KeyReader
             case 27: return new KeyEvent(KeyKind.Escape);
             case 9: return new KeyEvent(KeyKind.Tab, Ctrl: ctrl, Alt: alt, Shift: shift);
             case 127 or 8: return new KeyEvent(KeyKind.Backspace, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57348: return new KeyEvent(KeyKind.Insert, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57349: return new KeyEvent(KeyKind.Delete, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57350: return new KeyEvent(KeyKind.Left, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57351: return new KeyEvent(KeyKind.Right, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57352: return new KeyEvent(KeyKind.Up, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57353: return new KeyEvent(KeyKind.Down, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57354: return new KeyEvent(KeyKind.PageUp, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57355: return new KeyEvent(KeyKind.PageDown, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57356: return new KeyEvent(KeyKind.Home, Ctrl: ctrl, Alt: alt, Shift: shift);
+            case 57357: return new KeyEvent(KeyKind.End, Ctrl: ctrl, Alt: alt, Shift: shift);
             case 32: return new KeyEvent(KeyKind.Char, ' ', Ctrl: ctrl, Alt: alt);
             case 57414: return new KeyEvent(KeyKind.Enter, Ctrl: ctrl, Alt: alt, Shift: shift);   // keypad enter
             case 57399 or 57400 or 57401 or 57402 or 57403 or 57404 or 57405 or 57406 or 57407 or 57408:
@@ -403,6 +445,7 @@ internal static class KeyReader
         if ((code & 0x40) != 0)
         {
             // Wheel: button 0 = up, 1 = down.
+            if ((code & 2) != 0 || release) return null; // horizontal or a spurious wheel-up edge
             var up = (code & 0x03) == 0;
             return up ? new KeyEvent(KeyKind.MouseScrollUp, Ctrl: ctrl, Alt: alt, Shift: shift, MouseRow: row, MouseCol: col)
                       : new KeyEvent(KeyKind.MouseScrollDown, Ctrl: ctrl, Alt: alt, Shift: shift, MouseRow: row, MouseCol: col);
@@ -414,6 +457,7 @@ internal static class KeyReader
         {
             // Drag with left button held (button bits read 0 during left-drag motion).
             if (button == 0) return new KeyEvent(KeyKind.MouseDrag, MouseRow: row, MouseCol: col);
+            if (button == 3 && TrackHover) return new KeyEvent(KeyKind.MouseMove, MouseRow: row, MouseCol: col);
             return null; // hover / other-button motion: ignore
         }
 
@@ -529,7 +573,7 @@ internal static class KeyReader
 
                         if (inPaste)
                         {
-                            if (ch != '\0') pasteBuf.Append(ch == '\r' ? '\n' : ch);
+                            if (ch != '\0') pasteBuf.Append(ch);
                             continue;
                         }
 
@@ -557,6 +601,10 @@ internal static class KeyReader
 
     private static uint _prevButtonState;
 
+    // Classic Win32 uses WHEEL_DELTA (120), including fractional or batched detents.
+    // ConPTY's InputStateMachineEngine synthesizes +/-0x80 for one SGR wheel report.
+    internal static double WindowsWheelSteps(short delta) => delta is 128 or -128 ? 1 : Math.Abs((int)delta) / 120.0;
+
     private static KeyEvent? FromMouseEventRecord(in MOUSE_EVENT_RECORD me)
     {
         bool ctrl = (me.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
@@ -568,9 +616,9 @@ internal static class KeyReader
         {
             // High word of dwButtonState is the wheel delta (signed). Positive = wheel up.
             short delta = (short)((me.dwButtonState >> 16) & 0xFFFF);
-            return delta > 0
-                ? new KeyEvent(KeyKind.MouseScrollUp, Ctrl: ctrl, Alt: alt, Shift: shift, MouseRow: row, MouseCol: colPos)
-                : new KeyEvent(KeyKind.MouseScrollDown, Ctrl: ctrl, Alt: alt, Shift: shift, MouseRow: row, MouseCol: colPos);
+            if (delta == 0) return null;
+            return new KeyEvent(delta > 0 ? KeyKind.MouseScrollUp : KeyKind.MouseScrollDown,
+                Ctrl: ctrl, Alt: alt, Shift: shift, MouseRow: row, MouseCol: colPos) { WheelSteps = WindowsWheelSteps(delta) };
         }
 
         bool leftNow = (me.dwButtonState & FROM_LEFT_1ST_BUTTON) != 0;
@@ -585,6 +633,7 @@ internal static class KeyReader
         if (me.dwEventFlags == MOUSE_MOVED)
         {
             if (leftNow) return new KeyEvent(KeyKind.MouseDrag, MouseRow: row, MouseCol: colPos);
+            if (TrackHover && !rightNow && !middleNow) return new KeyEvent(KeyKind.MouseMove, MouseRow: row, MouseCol: colPos);
             return null;
         }
 
@@ -644,6 +693,8 @@ internal static class KeyReader
                 or VK_LWIN or VK_RWIN or VK_NUMLOCK or VK_SCROLL: return null; // modifier-only
         }
 
+        if (ctrl && !alt && ke.wVirtualKeyCode == 'V' && ch is '\0' or '\x16')
+            return new KeyEvent(KeyKind.Char, 'v', Ctrl: true, Shift: shift);
         if (ctrl && ch is >= (char)1 and <= (char)26)
         {
             // Ctrl+A..Z arrive as 1..26; normalize to the letter.

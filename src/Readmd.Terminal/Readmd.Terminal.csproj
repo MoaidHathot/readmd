@@ -16,4 +16,13 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Readmd.Tests" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(MasrahRoot)' != ''">
+    <ProjectReference Include="$(MasrahRoot)/src/Masrah.Markdown/Masrah.Markdown.csproj" />
+    <ProjectReference Include="$(MasrahRoot)/src/Masrah.Imaging.Stb/Masrah.Imaging.Stb.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MasrahRoot)' == '' and '$(MasrahVersion)' != ''">
+    <PackageReference Include="Masrah.Markdown" Version="[$(MasrahVersion)]" />
+    <PackageReference Include="Masrah.Imaging.Stb" Version="[$(MasrahVersion)]" />
+  </ItemGroup>
 </Project>

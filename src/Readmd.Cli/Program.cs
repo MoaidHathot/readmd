@@ -65,6 +65,7 @@ var graphicsOption = new Option<string?>("--graphics", ["-g"])
     Description = "Inline image protocol: auto (default: detect via terminal queries), sixel, kitty, iterm2, half-block, or none.",
 };
 graphicsOption.AcceptOnlyFromAmong("auto", "sixel", "kitty", "iterm2", "half-block", "none");
+var masrahOption = new Option<bool>("--masrah") { Description = "Use the experimental Masrah document renderer (requires a Masrah-enabled build)." };
 var asciiOption = new Option<bool>("--ascii")
 {
     Description = "Use plain ASCII glyphs instead of box drawing and symbols (for fonts/terminals without them, or clean piped text).",
@@ -96,10 +97,11 @@ foreach (var a in args)
     filteredArgs.Add(a);
 }
 args = filteredArgs.ToArray();
-var widthOption = new Option<int?>("--width", ["-w"])
+var widthOption = new Option<string?>("--width", ["-w"])
 {
-    Description = "Maximum reading width in columns (content is centred when the terminal is wider); also the wrap width for --print. Default: full width (config: maxWidth).",
+    Description = "Reading width: " + ReadingWidth.Help + ". Applies after side panes. Also sets --print wrapping (config: maxWidth).",
 };
+var imageRowsOption = new Option<int?>("--image-rows") { Description = "Maximum inline image height in rows, 1–128 or 0 for automatic (config: maxImageRows)." };
 
 var version = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
               ?? Assembly.GetExecutingAssembly().GetName().Version?.ToString()
@@ -120,7 +122,9 @@ var root = new RootCommand("readmd — a terminal-first Markdown viewer with liv
     rootOption,
     colorOption,
     widthOption,
+    imageRowsOption,
     graphicsOption,
+    masrahOption,
     asciiOption,
     offlineOption,
     noWatchOption,
@@ -223,7 +227,27 @@ root.SetAction(async (parse, ct) =>
     var rootArg = parse.GetValue(rootOption);
     var colorArg = parse.GetValue(colorOption);
     var widthArg = parse.GetValue(widthOption);
+    var imageRows = parse.GetValue(imageRowsOption);
+    var pageWidth = ReadingWidth.Auto;
+    if (widthArg != null && !ReadingWidth.TryParse(widthArg, out pageWidth))
+    {
+        Console.Error.WriteLine("readmd: --width must be " + ReadingWidth.Help + ".");
+        return 2;
+    }
+    if (imageRows is < 0 or > 128)
+    {
+        Console.Error.WriteLine("readmd: --image-rows must be 0 (automatic) or 1–128.");
+        return 2;
+    }
     var graphicsArg = parse.GetValue(graphicsOption);
+    bool useMasrah = parse.GetValue(masrahOption);
+#if !MASRAH
+    if (useMasrah)
+    {
+        Console.Error.WriteLine("This build has no Masrah renderer. Build with -p:MasrahRoot=<absolute path to the Masrah checkout> or -p:MasrahVersion=<package version>.");
+        return 2;
+    }
+#endif
     var asciiArg = parse.GetValue(asciiOption);
     var offlineArg = parse.GetValue(offlineOption);
     var noWatch = parse.GetValue(noWatchOption);
@@ -369,11 +393,13 @@ root.SetAction(async (parse, ct) =>
     var graphicsAuto = Readmd.Terminal.TerminalCapabilities.IsAuto(graphicsChoice);
     var colorMode = Readmd.Terminal.TerminalCapabilities.ResolveColors(colorArg ?? config.Color);
     var layout = new LayoutSettings(
-        MaxWidth: Math.Max(0, widthArg ?? config.MaxWidth ?? 0),
+        Width: widthArg != null ? pageWidth : config.PageWidth ?? (useMasrah ? ReadingWidth.Auto : ReadingWidth.Full),
+        ImageRows: imageRows ?? Math.Clamp(config.MaxImageRows ?? 0, 0, 128),
         LineNumbers: config.LineNumbers ?? true,
         TabSize: Math.Clamp(config.TabSize ?? 4, 1, 16),
         SmartPunctuation: config.SmartPunctuation ?? false);
     var viewerPrefs = new ViewerPrefs(
+        Masrah: useMasrah,
         ThemeAuto: themeStr.Equals("auto", StringComparison.OrdinalIgnoreCase) && customTheme is null,
         GraphicsAuto: graphicsAuto,
         Colors: colorMode,
@@ -393,11 +419,6 @@ root.SetAction(async (parse, ct) =>
         StartWithPicker: startWithPicker,
         DisplayName: displayName,
         Slides: slides);
-    if (widthArg is < 20)
-    {
-        Console.Error.WriteLine("readmd: --width must be at least 20 columns.");
-        return 2;
-    }
 
     // The diagram renderer is created lazily, only for the paths that actually render diagrams
     // (terminal / browser / export). --print and stdin text output never touch it, so they skip
@@ -601,8 +622,7 @@ static async Task<int> RunPrintAsync(string full, bool fromStdin, bool dark, boo
     // Overlap the TextMate registry construction (~35 ms) with the Markdown parse when the document
     // has fenced code and colour is wanted; it's wasted work otherwise.
     if (color && (markdown.Contains("```") || markdown.Contains("~~~"))) _ = CodeHighlighter.WarmUpAsync(dark);
-    var width = !Console.IsOutputRedirected && Console.WindowWidth > 0 ? Console.WindowWidth : 100;
-    if (layout.MaxWidth > 0) width = Math.Min(width, layout.MaxWidth + 1);
+    int width = layout.Width.PrintWidth(Console.IsOutputRedirected ? null : Console.WindowWidth);
 
     // One parse + layout; the diagrams it found drive the (optional) box-art pass below.
     var laid = DocumentTextRenderer.Layout(markdown, dark, width, color,
@@ -668,12 +688,16 @@ static async Task<int> RunTerminalAsync(string file, bool dark, DiagramTheme the
 {
     // One-off browser server spun up by the viewer's 'o' action; tracked so we can dispose it.
     WebViewerServer? sideServer = null;
+    await using var typesetter = prefs.Masrah ? new TerminalMath() : null;
     await using var viewer = new TerminalViewer(new TerminalViewerOptions
     {
         FilePath = file,
         Root = rootDir,
         DarkTerminal = dark,
-        MaxWidth = layout.MaxWidth,
+        UseMasrah = prefs.Masrah,
+        RenderFormula = typesetter is null ? null : typesetter.RenderAsync,
+        PageWidth = layout.Width,
+        MaxImageRows = layout.ImageRows,
         LineNumbers = layout.LineNumbers,
         TabSize = layout.TabSize,
         SmartPunctuation = layout.SmartPunctuation,
@@ -761,10 +785,11 @@ internal sealed class PrintVersionAction(string version) : SynchronousCommandLin
 }
 
 /// <summary>Layout settings resolved from flags + config, shared by the terminal and print paths.</summary>
-internal sealed record LayoutSettings(int MaxWidth, bool LineNumbers, int TabSize, bool SmartPunctuation);
+internal sealed record LayoutSettings(ReadingWidth Width, int ImageRows, bool LineNumbers, int TabSize, bool SmartPunctuation);
 
 /// <summary>Interactive-viewer preferences resolved from flags + config.</summary>
 internal sealed record ViewerPrefs(
+    bool Masrah,
     bool ThemeAuto, bool GraphicsAuto, Readmd.Terminal.ColorMode Colors, bool Hyperlinks, int WheelLines, bool ConfirmExternalLinks,
     bool Offline, bool Watch, bool RememberPosition, bool Scrollbar, string? ThemeName,
     IReadOnlyDictionary<string, Readmd.Terminal.TerminalTheme> NamedThemes, IReadOnlyList<string> ThemeCycle, int? StartLine, string? StartSearch,

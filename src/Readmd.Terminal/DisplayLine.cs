@@ -54,7 +54,12 @@ public enum CellStyle
 }
 
 /// <summary>A run of text sharing one style/color within a display line.</summary>
-public sealed record StyledSpan(string Text, Rgb? Color = null, CellStyle Style = CellStyle.None, int? LinkId = null, Rgb? Background = null);
+public sealed record StyledSpan(string Text, Rgb? Color = null, CellStyle Style = CellStyle.None, int? LinkId = null, Rgb? Background = null)
+{
+    internal string? ImageSource { get; init; }
+}
+
+internal readonly record struct PageImage(string Key, string Alt, int? Link, int Left, int Top, int Width, int Height);
 
 /// <summary>The kind of source block a display line was produced from.</summary>
 public enum BlockKind
@@ -99,9 +104,16 @@ public sealed record FoldRegion(int Id, int HeaderLine, int StartLine, int EndLi
 /// </summary>
 public sealed class DisplayLine
 {
+    // null starts a new logical line. Empty joins a split token; a space restores dropped
+    // whitespace. Continuation gutters and highlighted-code padding are presentation only.
+    internal string? JoinBefore { get; set; }
+    internal int ContinuationPrefix { get; set; }
+    internal int TrailingDecoration { get; set; }
     public List<StyledSpan> Spans { get; } = [];
+    internal int Revision { get; private set; }
     public string? HeadingId { get; init; }
-    public int SourceLine { get; init; }
+    public int SourceLine { get; set; }
+    internal (int Column, int Line)? JoinedSource { get; init; }
 
     /// <summary>
     /// Identifies the source block this line belongs to (0 = none/separator). Lines of one block
@@ -134,6 +146,16 @@ public sealed class DisplayLine
     /// <summary>If set, the key of a diagram whose image is drawn at this line.</summary>
     public string? DiagramKey { get; set; }
     public int DiagramRows { get; set; }
+    internal int ImageRowOffset { get; init; }
+    internal List<PageImage>? Media { get; set; }
+    internal int? CopyColumn { get; set; }
+    internal int? ExpandColumn { get; set; }
+    internal string? Formula { get; set; }
+    internal int FormulaRows { get; set; }
+    internal int[]? LogicalColumns { get; set; }
+    internal int[]? VisualColumns { get; set; }
+    internal int LogicalColumn(int col) => LogicalColumns is { } map && (uint)col < map.Length ? map[col] : col;
+    internal int VisualColumn(int col) => VisualColumns is { } map && (uint)col < map.Length ? map[col] : col;
     public int DiagramCols { get; set; }
 
     /// <summary>Column at which the image/diagram for this anchor is drawn (its block indentation).</summary>
@@ -167,6 +189,7 @@ public sealed class DisplayLine
     {
         Spans.Clear();
         Spans.AddRange(spans);
+        Revision++;
     }
 
     public static DisplayLine Empty() => new();

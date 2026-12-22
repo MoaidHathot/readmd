@@ -7,6 +7,9 @@
     <LangVersion>latest</LangVersion>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <!-- Release builds ship both renderers. Source checkouts can still build classic alone. -->
+    <MasrahVersion Condition="'$(WithMasrah)' == 'true' and '$(MasrahRoot)' == '' and '$(MasrahVersion)' == ''">0.5.0-alpha.5</MasrahVersion>
+    <DefineConstants Condition="'$(MasrahRoot)' != '' or '$(MasrahVersion)' != ''">$(DefineConstants);MASRAH</DefineConstants>
   </PropertyGroup>
 
 </Project>

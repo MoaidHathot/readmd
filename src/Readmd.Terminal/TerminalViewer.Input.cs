@@ -9,12 +9,15 @@ public sealed partial class TerminalViewer
     // ---------------- diagram rendering ----------------
     private void KickoffDiagramRenders(bool forceDiagramRerender = false)
     {
+        if (IsEditing) return;
+        long revision = _revision;
+        var theme = _diagramTheme;
+        var token = _lifetimeCts.Token;
         // Text-only output (graphics: none): render each diagram as box art (D2/PlantUML) when a
         // backend can, else show its source — never a blank caption.
         if (_graphicsMode == GraphicsMode.None)
         {
             KickoffTextDiagrams();
-            KickoffImageLoads();
             return;
         }
 
@@ -40,11 +43,12 @@ public sealed partial class TerminalViewer
             lock (_stateLock) { ReservePlaceholderRows(key); _dirty = true; }
             _ = Task.Run(async () =>
             {
-                var result = await _diagrams.RenderAsync(req, _diagramTheme, _lifetimeCts.Token);
+                var result = await _diagrams.RenderAsync(req, theme, token);
                 // A failed image render still has a useful text fallback for D2/PlantUML.
-                string? text = result.Status == DiagramStatus.Ready ? null : await _diagrams.RenderTextAsync(req, _lifetimeCts.Token);
+                string? text = result.Status == DiagramStatus.Ready ? null : await _diagrams.RenderTextAsync(req, token);
                 lock (_stateLock)
                 {
+                    if (revision != _revision || theme != _diagramTheme || token.IsCancellationRequested) return;
                     // Only replace if we got a good render (keeps the old image visible on failure).
                     if (result.Status == DiagramStatus.Ready)
                     {
@@ -60,7 +64,7 @@ public sealed partial class TerminalViewer
                         _diagramResults[key] = result;
                         ShowDiagramError(key, result.Error, textArt: text);
                     }
-                    ClearDiagramCaches();
+                    InvalidateMedia(key);
                     _forceHardClear = true;
                     _dirty = true;
                 }
@@ -81,6 +85,8 @@ public sealed partial class TerminalViewer
     /// <summary>graphics: none — fill each diagram's rows with its text rendering (or source).</summary>
     private void KickoffTextDiagrams()
     {
+        var revision = _revision;
+        var token = _lifetimeCts.Token;
         foreach (var (key, request) in _pendingDiagrams)
         {
             if (_diagramRequested.Contains(key)) continue;
@@ -90,9 +96,13 @@ public sealed partial class TerminalViewer
             lock (_stateLock) { ShowDiagramText(key, null, req); }
             _ = Task.Run(async () =>
             {
-                var text = await _diagrams.RenderTextAsync(req, _lifetimeCts.Token);
+                var text = await _diagrams.RenderTextAsync(req, token);
                 if (text is null) return;
-                lock (_stateLock) { ShowDiagramText(key, text, req); _dirty = true; }
+                lock (_stateLock)
+                {
+                    if (revision != _revision || token.IsCancellationRequested || !ShowsSource(key)) return;
+                    ShowDiagramText(key, text, req); _dirty = true;
+                }
             });
         }
     }
@@ -103,6 +113,7 @@ public sealed partial class TerminalViewer
     /// </summary>
     private void ShowDiagramText(string key, string? textArt, DiagramRequest request)
     {
+        _frameHeadingRows = null;
         var list = _lines;
         string reserveTag = "reserve:" + key;
         for (int anchor = list.Count - 1; anchor >= 0; anchor--)
@@ -138,31 +149,26 @@ public sealed partial class TerminalViewer
 
     private void KickoffImageLoads()
     {
-        // Pre-seed cached images synchronously.
-        foreach (var (key, _) in _pendingImages)
-        {
-            var cached = _imageLoader.TryGet(key);
-            if (cached is { Status: DiagramStatus.Ready })
-                lock (_stateLock) { _diagramResults[key] = cached; ReserveDiagramRows(key, cached); }
-        }
-
+        var revision = _revision;
+        var token = _lifetimeCts.Token;
         foreach (var (key, url) in _pendingImages)
         {
             if (_diagramRequested.Contains(key)) continue;
-            if (_diagramResults.TryGetValue(key, out var existing) && existing.Status == DiagramStatus.Ready) continue;
             _diagramRequested.Add(key);
             var imgUrl = url;
             var docPath = _currentPath;
             lock (_stateLock) { ReservePlaceholderRows(key); _dirty = true; }
             _ = Task.Run(async () =>
             {
-                var result = await _imageLoader.LoadAsync(imgUrl, docPath);
+                var result = await _imageLoader.LoadAsync(imgUrl, docPath, token);
                 lock (_stateLock)
                 {
+                    if (revision != _revision || token.IsCancellationRequested || _graphicsMode == GraphicsMode.None) return;
+                    if (_diagramResults.TryGetValue(key, out var old) && ReferenceEquals(old, result)) return;
                     _diagramResults[key] = result;
                     if (result.Status == DiagramStatus.Ready) ReserveDiagramRows(key, result);
                     else ShowDiagramError(key, result.Error, "image error");   // say why it's blank
-                    ClearDiagramCaches();
+                    InvalidateMedia(key);
                     _dirty = true;
                 }
             });
@@ -172,20 +178,20 @@ public sealed partial class TerminalViewer
         foreach (var (groupKey, urls) in _pendingImageGroups)
         {
             if (_diagramRequested.Contains(groupKey)) continue;
-            if (_diagramResults.TryGetValue(groupKey, out var existing) && existing.Status == DiagramStatus.Ready) continue;
             _diagramRequested.Add(groupKey);
             var groupUrls = urls;
             var docPath = _currentPath;
             lock (_stateLock) { ReservePlaceholderRows(groupKey); _dirty = true; }
             _ = Task.Run(async () =>
             {
-                var result = await _imageLoader.LoadGroupAsync(groupKey, groupUrls, docPath);
+                var result = await _imageLoader.LoadGroupAsync(groupKey, groupUrls, docPath, token);
                 lock (_stateLock)
                 {
+                    if (revision != _revision || token.IsCancellationRequested || _graphicsMode == GraphicsMode.None) return;
                     _diagramResults[groupKey] = result;
                     if (result.Status == DiagramStatus.Ready) ReserveDiagramRows(groupKey, result);
                     else ShowDiagramError(groupKey, result.Error, "image error");
-                    ClearDiagramCaches();
+                    InvalidateMedia(groupKey);
                     _forceHardClear = true;
                     _dirty = true;
                 }
@@ -200,6 +206,8 @@ public sealed partial class TerminalViewer
     /// </summary>
     private void ReservePlaceholderRows(string key)
     {
+        if (!_diagramIndents.ContainsKey(key)) return; // measured table slots already own their rows
+        _frameHeadingRows = null;
         if (_graphicsMode == GraphicsMode.None) return;
         if (_diagramResults.TryGetValue(key, out var r) && r.Status == DiagramStatus.Ready) return;
         int rows = _lastKnownRows.TryGetValue(key, out var known) ? known : 3;
@@ -231,6 +239,8 @@ public sealed partial class TerminalViewer
     /// </summary>
     private void ReserveDiagramRows(string key, DiagramResult result, bool adjustScroll = true)
     {
+        if (!_diagramIndents.ContainsKey(key)) return;
+        _frameHeadingRows = null;
         // A diagram toggled to its source (or text-only mode) gets source rows instead of image rows.
         if (ShowsSource(key) && _pendingDiagrams.TryGetValue(key, out var req))
         {
@@ -255,9 +265,11 @@ public sealed partial class TerminalViewer
             for (int i = anchor + 1; i < list.Count && list[i].DiagramKey == "reserve:" + key; i++) existing++;
 
             // Placeholder rows (with their "rendering…" text) are replaced by clean blank rows.
-            for (int i = 0; i < existing; i++) list.RemoveAt(anchor + 1);
-            for (int i = 0; i < needed; i++)
-                list.Insert(anchor + 1, new DisplayLine { DiagramKey = "reserve:" + key });
+            list.RemoveRange(anchor + 1, existing);
+            var reserve = new DisplayLine[needed];
+            string tag = "reserve:" + key;
+            for (int i = 0; i < needed; i++) reserve[i] = new DisplayLine { DiagramKey = tag, ImageRowOffset = i + 1, DiagramRows = needed };
+            list.InsertRange(anchor + 1, reserve);
 
             int delta = needed - existing;
             // Keep the viewport stable for async single-diagram resolution.
@@ -267,11 +279,12 @@ public sealed partial class TerminalViewer
     }
 
     /// <summary>
-    /// Renders a failed diagram's error inline: recolours each anchor caption red and inserts the
-    /// wrapped error message on the reserved rows beneath it, so the user sees why nothing rendered.
+    /// Show an error and fallback on reserved rows without mutating the searchable caption.
     /// </summary>
     private void ShowDiagramError(string key, string? error, string label = "diagram error", string? textArt = null)
     {
+        if (!_diagramIndents.ContainsKey(key)) return;
+        _frameHeadingRows = null;
         var list = _lines;
         var msg = string.IsNullOrWhiteSpace(error) ? "could not be rendered" : error!.Trim();
 
@@ -287,13 +300,9 @@ public sealed partial class TerminalViewer
         for (int a = anchors.Count - 1; a >= 0; a--)
         {
             int anchor = anchors[a];
-            // Recolour the caption to signal failure (keep any gutter/indent spans in front).
             var cap = list[anchor];
-            int keep = 0;
-            while (keep < cap.Spans.Count && cap.Spans[keep].Text.Trim().Length == 0) keep++;
-            cap.Spans.RemoveRange(keep, cap.Spans.Count - keep);
-            cap.Spans.Add(new StyledSpan(Glyphs.Error, errColor, CellStyle.Bold));
-            cap.Spans.Add(new StyledSpan(label, errColor, CellStyle.Bold));
+            // The same line object is shared with the searchable layout. Leave the caption
+            // and any link intact and confine error styling to inserted rows.
 
             // Remove existing reserved rows for this anchor, then insert the error lines.
             int existing = 0;
@@ -314,8 +323,11 @@ public sealed partial class TerminalViewer
                 line.Spans.Add(new StyledSpan(new string(' ', 2 + cap.DiagramIndent) + wrapped[i], _theme.Muted));
                 list.Insert(anchor + 1, line);
             }
+            var title = new DisplayLine { DiagramKey = reserveTag };
+            title.Spans.Add(new StyledSpan(new string(' ', cap.DiagramIndent) + Glyphs.Error + label, errColor, CellStyle.Bold));
+            list.Insert(anchor + 1, title);
             // Keep the viewport stable if rows were added above the current top.
-            int delta = wrapped.Count + sourceLines.Count - existing;
+            int delta = 1 + wrapped.Count + sourceLines.Count - existing;
             if (delta != 0 && anchor < _scroll) _scroll = Math.Max(0, _scroll + delta);
         }
     }
@@ -358,6 +370,7 @@ public sealed partial class TerminalViewer
         if (newScroll != _scroll)
         {
             _scroll = newScroll;
+            _hoverLink = -1;
             _dirty = true;
         }
     }
@@ -392,7 +405,7 @@ public sealed partial class TerminalViewer
 
         if (isEscape)
         {
-            _searchMode = false; _searchHits.Clear(); _hitLines.Clear(); _searchHitIndex = -1; _dirty = true;
+            _searchMode = false; _searchQuery = ""; _searchHits.Clear(); _hitLines.Clear(); _searchHitIndex = -1; _dirty = true;
             return;
         }
         if (isEnter)
@@ -466,9 +479,9 @@ public sealed partial class TerminalViewer
             }
             // Search the FULL layout (folded regions included) so a hit inside a collapsed section
             // can be jumped to; jumping unfolds it.
-            foreach (var line in _allLines)
+            foreach (var flow in Flows())
             {
-                var text = line.PlainText;
+                var text = flow.Text;
                 if (text.Length == 0) continue;
                 if (regex is not null)
                 {
@@ -477,7 +490,7 @@ public sealed partial class TerminalViewer
                         foreach (System.Text.RegularExpressions.Match m in regex.Matches(text))
                         {
                             if (m.Length == 0) continue;
-                            AddHit(line, text, m.Index, m.Length);
+                            AddHit(flow, m.Index, m.Length);
                         }
                     }
                     catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { }
@@ -486,7 +499,7 @@ public sealed partial class TerminalViewer
                 int idx = 0;
                 while ((idx = text.IndexOf(_searchQuery, idx, comparison)) >= 0)
                 {
-                    AddHit(line, text, idx, _searchQuery.Length);
+                    AddHit(flow, idx, _searchQuery.Length);
                     idx += _searchQuery.Length;
                 }
             }
@@ -496,7 +509,7 @@ public sealed partial class TerminalViewer
                 // gives every hit's row; a per-hit linear scan would be hits × lines on a common word.
                 var rowOf = new Dictionary<DisplayLine, int>(ReferenceEqualityComparer.Instance);
                 for (int i = 0; i < _lines.Count; i++) rowOf.TryAdd(_lines[i], i);
-                _searchHitIndex = _searchHits.FindIndex(h => rowOf.TryGetValue(h.Line, out var row) && row >= _scroll);
+                _searchHitIndex = _searchHits.FindIndex(h => rowOf.TryGetValue(h, out var row) && row >= _scroll);
                 if (_searchHitIndex < 0) _searchHitIndex = 0;
                 if (jumpToFirst) ScrollToHit(_searchHitIndex);
             }
@@ -505,16 +518,6 @@ public sealed partial class TerminalViewer
     }
 
     private string? _searchError;
-
-    private void AddHit(DisplayLine line, string text, int idx, int length)
-    {
-        // Hits are stored in DISPLAY columns (wide/emoji glyphs are two cells) so the highlight
-        // lands exactly where the match is drawn, not shifted right of it.
-        int col = TextWidth.OfPrefix(text, idx);
-        int len = TextWidth.Of(text.Substring(idx, Math.Min(length, text.Length - idx)));
-        _searchHits.Add((line, col, Math.Max(1, len)));
-        _hitLines.Add(line);
-    }
 
     /// <summary>Index of a line object in the visible projection, or -1 when hidden by a fold.</summary>
     private int VisibleIndexOf(DisplayLine line)
@@ -535,7 +538,7 @@ public sealed partial class TerminalViewer
     private void ScrollToHit(int hitIndex)
     {
         if (hitIndex < 0 || hitIndex >= _searchHits.Count) return;
-        var line = _searchHits[hitIndex].Line;
+        var line = _searchHits[hitIndex];
         int idx = VisibleIndexOf(line);
         if (idx < 0)
         {
@@ -627,9 +630,7 @@ public sealed partial class TerminalViewer
 
     private int FindHeadingLine(string id)
     {
-        for (int i = 0; i < _lines.Count; i++)
-            if (_lines[i].HeadingId == id) return i;
-        return -1;
+        return HeadingRows().GetValueOrDefault(id, -1);
     }
 
     /// <summary>
@@ -841,7 +842,7 @@ public sealed partial class TerminalViewer
 
     private string BlockText(BlockInfo info)
     {
-        if (info.Text is { Length: > 0 } && info.Kind is BlockKind.Code or BlockKind.Diagram or BlockKind.Math or BlockKind.Image)
+        if (info.Text is { Length: > 0 } && info.Kind is BlockKind.Code or BlockKind.Diagram or BlockKind.Math or BlockKind.Image or BlockKind.Table)
             return info.Text;
         var lines = _allLines.Where(l => l.BlockId == info.Id).ToList();
         var sb = new StringBuilder();
@@ -860,7 +861,8 @@ public sealed partial class TerminalViewer
                 continue;
             }
             t = t.Replace("▌", "").TrimStart(' ', '•', '◦', '▪', '▸', '▾', '●', '◗', '·', '☑', '☐', '*', '-', '+', '>', '|');
-            sb.Append(t.Trim()).Append('\n');
+            if (sb.Length != 0) sb.Append(l.JoinBefore ?? "\n");
+            sb.Append(l.JoinBefore == null ? t.TrimStart() : l.PlainText[l.ContinuationPrefix..]);
         }
         return sb.ToString().TrimEnd('\n');
     }
@@ -892,7 +894,8 @@ public sealed partial class TerminalViewer
     }
 
     /// <summary>True when this diagram's rows should show text (source/box art) instead of the image.</summary>
-    private bool ShowsSource(string key) => _showSource.Contains(key) || _graphicsMode == GraphicsMode.None;
+    private bool ShowsSource(string key) => _showSource.Contains(key) || _graphicsMode == GraphicsMode.None ||
+        (IsEditing && _pendingDiagrams.ContainsKey(key) && !_diagramResults.ContainsKey(key));
 
     // ---------------- links & navigation ----------------
     private int _activeLinkOrdinal = -1;   // Tab-cycled link (index into _links), -1 = none
@@ -904,20 +907,8 @@ public sealed partial class TerminalViewer
         // A fold placeholder at the top: Enter expands it.
         int top = ActiveLineIndex();
         if (top >= 0 && _lines[top].FoldPlaceholder != 0) { FoldActive(FoldOp.Open); return; }
-        // Find the first link occurring on a visible line.
-        for (int row = 0; row < ViewportHeight; row++)
-        {
-            int lineIndex = _scroll + row;
-            if (lineIndex >= _lines.Count) break;
-            foreach (var span in _lines[lineIndex].Spans)
-            {
-                if (span.LinkId is { } id && id < _links.Count)
-                {
-                    FollowLink(_links[id]);
-                    return;
-                }
-            }
-        }
+        var visible = VisibleLinkIds();
+        if (visible.Count > 0) { FollowLink(_links[visible[0]]); return; }
         SetStatus("No link on screen (f: link hints)");
     }
 
@@ -943,6 +934,9 @@ public sealed partial class TerminalViewer
             foreach (var span in _lines[lineIndex].Spans)
                 if (span.LinkId is { } id && id < _links.Count && !ids.Contains(id)) ids.Add(id);
             if (_lines[lineIndex].ImageLinkId is { } il && il < _links.Count && !ids.Contains(il)) ids.Add(il);
+            if (_lines[lineIndex].Media is { } cells)
+                foreach (var cell in cells)
+                    if (cell.Link is { } link && link < _links.Count && !ids.Contains(link)) ids.Add(link);
         }
         return ids;
     }
@@ -1017,14 +1011,22 @@ public sealed partial class TerminalViewer
     {
         if (_helpMode) { _helpMode = false; _dirty = true; return; }
         if (_tocMode) return; // overlay is keyboard-driven
-        // Status bar row is the bottom; ignore clicks there.
+        if (_options.UseMasrah && ReaderChromeClick(screenRow, screenCol)) return;
         if (screenRow >= ViewportHeight) return;
         if (SidebarClick(screenRow, screenCol)) return;
+        if (SourceWidth > 0 && screenCol >= _screen.Width - 1 - SourceWidth)
+        {
+            if ((uint)screenRow < _sourceMap.Length && _sourceMap[screenRow] > 0) GoToSourceLine(_sourceMap[screenRow]);
+            return;
+        }
 
         int lineIndex = _scroll + screenRow;
         if (lineIndex < 0 || lineIndex >= _lines.Count) return;
         var line = _lines[lineIndex];
         screenCol -= ContentOffset;   // content may be centred when a reading width is set
+        if (screenCol < 0 || screenCol >= ContentWidth) return;
+        screenCol = line.LogicalColumn(screenCol);
+        if (_options.UseMasrah && ReaderClick(line, screenCol, ctrl)) return;
 
         // Clicking a fold placeholder or a foldable header toggles the fold.
         if (line.FoldPlaceholder != 0 || line.FoldHeader != 0)
@@ -1065,6 +1067,8 @@ public sealed partial class TerminalViewer
         // 2) Click on an image/diagram's rendered area. A clickable (linked) image follows its
         //    link; any other image/diagram opens the focused full-screen view of that image.
         var anchor = AnchorForRow(lineIndex);
+        if (_options.UseMasrah && line.Kind == BlockKind.Table && _blocks.TryGetValue(line.BlockId, out var table))
+        { ExpandCode(table); return; }
         if (anchor?.ImageLinkId is { } imgLink && imgLink >= 0 && imgLink < _links.Count)
         {
             FollowLink(_links[imgLink], bypassConfirm: ctrl);
@@ -1095,6 +1099,7 @@ public sealed partial class TerminalViewer
     private void FollowLink(TerminalLink link, bool bypassConfirm = false)
     {
         _activeLinkOrdinal = -1;
+        if (link.Footnote != null) { _preview = link; _dirty = true; return; }
         var resolved = _resolver.Resolve(link.Url, _currentPath);
         switch (resolved.Kind)
         {
@@ -1190,15 +1195,20 @@ public sealed partial class TerminalViewer
 
     private void OpenImageFile(string absolutePath)
     {
+        var revision = _revision;
         var url = Path.GetRelativePath(Path.GetDirectoryName(_currentPath) ?? ".", absolutePath).Replace('\\', '/');
         var key = MarkdownTerminalRenderer.ImageKey(url);
         var docPath = _currentPath;
         _ = Task.Run(async () =>
         {
             var result = await _imageLoader.LoadAsync(url, docPath);
-            lock (_stateLock) { _diagramResults[key] = result; }
-            if (result.Status == DiagramStatus.Ready) OpenFocusViewForKey(key);
-            else SetStatus("Image load failed: " + result.Error);
+            lock (_stateLock)
+            {
+                if (_revision != revision) return;
+                _diagramResults[key] = result;
+                if (result.Status == DiagramStatus.Ready) OpenFocusViewForKey(key);
+                else SetStatus("Image load failed: " + result.Error);
+            }
         });
     }
 
@@ -1264,6 +1274,7 @@ public sealed partial class TerminalViewer
             ClearDiagramCaches();
             _forceHardClear = true;
             _refreshWipe = true;   // clean-wipe: clear-only frame, then repaint (clears Sixel artifacts)
+            _diagramRequested.Clear();
             Relayout();
         }
         // Re-request anything still pending (or that failed before).
@@ -1271,51 +1282,57 @@ public sealed partial class TerminalViewer
         SetStatus("Re-rendered", 1.0);
     }
 
-    /// <summary>Zooms diagrams in/out (Ctrl+wheel). Affects only diagram image size, not text.</summary>
-    private void ZoomDiagrams(int delta)
+    private double _wheelRemainder;
+    private void ZoomWheel(KeyEvent key)
     {
-        int next = Math.Clamp(_diagramZoom + delta, -3, 6);
-        if (next == _diagramZoom) return;
-        lock (_stateLock)
-        {
-            _diagramZoom = next;
-            ClearDiagramCaches();
-            _forceHardClear = true;
-            foreach (var (key, result) in _diagramResults)
-                if (result.Status == DiagramStatus.Ready)
-                    ReserveDiagramRows(key, result);
-            _dirty = true;
-        }
-        SetStatus($"Diagram zoom: {(_diagramZoom >= 0 ? "+" : "")}{_diagramZoom}", 1.2);
+        _wheelRemainder += (key.Kind == KeyKind.MouseScrollUp ? 1 : -1) * key.WheelSteps;
+        int delta = (int)Math.Round(_wheelRemainder, 8);
+        _wheelRemainder -= delta;
+        if (delta != 0) ZoomDiagrams(delta, key.MouseRow, key.MouseCol);
     }
 
-    /// <summary>Resets diagram zoom to its default (Ctrl+0).</summary>
-    private void ResetZoom()
+    /// <summary>Apply the same factor once to both measured gallery slots and standalone media.</summary>
+    private void ZoomDiagrams(int delta, int mouseRow = 0, int? mouseCol = null)
     {
-        if (_diagramZoom == 0) return;
+        if (_graphicsMode == GraphicsMode.None || _pendingImages.Count + _pendingImageGroups.Count + _pendingDiagrams.Count == 0)
+        {
+            if (_diagramZoom + delta == 0) _diagramZoom = 0;
+            SetStatus("Text size: terminal Ctrl +/- or :mouse off for native wheel zoom");
+            return;
+        }
         lock (_stateLock)
         {
-            _diagramZoom = 0;
-            ClearDiagramCaches();
-            _forceHardClear = true;
-            foreach (var (key, result) in _diagramResults)
-                if (result.Status == DiagramStatus.Ready)
-                    ReserveDiagramRows(key, result);
-            _dirty = true;
+            int next = Math.Clamp(_diagramZoom + delta, -12, 18);
+            if (next != _diagramZoom)
+            {
+                var anchor = CaptureMediaAnchor(mouseRow, mouseCol - ContentOffset) ?? CaptureMediaAnchor();
+                _diagramZoom = next;
+                // Standalone media reserve rows in the projection. Only measured table
+                // cells require a new document layout; keep long text and highlighting intact.
+                if (_hasTableImages || _slideMode) ReflowForResize();
+                else
+                {
+                    if (!_options.UseMasrah) ClearDiagramCaches();
+                    _measured = _measured with { ImageRows = ImageRows, MediaStep = _diagramZoom };
+                    Project();
+                    _forceHardClear = true;
+                }
+                if (anchor is { } picture) RestoreMediaAnchor(picture);
+            }
+            _hoverLink = -1;
+            SetStatus($"Images {Math.Round(MediaScale * 100)}% · {ImageRows} rows max · v inspect · :zoom reset · text: terminal Ctrl +/-", 1.6);
         }
-        SetStatus("Diagram zoom: reset", 1.2);
     }
 
-    /// <summary>
-    /// Toggles "select" mode: turns off our mouse-wheel capture so the terminal's native
-    /// click-drag text selection works. Toggle back to restore wheel scrolling.
-    /// </summary>
+    private void ResetZoom() { _wheelRemainder = 0; ZoomDiagrams(-_diagramZoom); }
+
+    /// <summary>Mark mode needs viewer mouse reporting to track the selection.</summary>
     private void ToggleSelectionMode()
     {
         _selectionMode = !_selectionMode;
         // In mark mode we keep capturing the mouse (capture stays ON) so readmd can track the drag
         // selection itself and copy it on right-click. Outside mark mode the wheel scrolls.
-        KeyReader.SetMouseCapture(true);
+        if (_terminalMouse) SetTerminalMouse(false);
         if (!_selectionMode) ClearSelection();
         SetStatus(_selectionMode
             ? "Mark mode ON — drag to select; y, Enter or right-click copies; m exits"
@@ -1351,7 +1368,9 @@ public sealed partial class TerminalViewer
                 return;
             }
             _focusMode = true;
+            _focusSettleAt = 0;
             _focusKey = key;
+            _statusMessage = null;
             _focusZoom = 0;
             _focusPanRows = 0;
             _focusPanCols = 0;
@@ -1369,32 +1388,32 @@ public sealed partial class TerminalViewer
     /// <summary>Finds the ready image/diagram whose anchor is visible and closest to the top of the viewport.</summary>
     private string? NearestVisibleImageKey()
     {
-        string? best = null;
-        int bestDist = int.MaxValue;
-        foreach (var (key, result) in _diagramResults)
+        for (int i = _scroll; i < Math.Min(_lines.Count, _scroll + ViewportHeight); i++)
         {
-            if (result.Status != DiagramStatus.Ready || result.Png is null) continue;
-            int rowsTall = DiagramRows(result);
-            foreach (int anchor in FindAllDiagramLines(key))
-            {
-                int top = anchor - _scroll;
-                int bottom = top + 1 + rowsTall;      // caption + image rows
-                if (bottom <= 0 || top >= ViewportHeight) continue;   // off-screen
-                int dist = Math.Abs(top);
-                if (dist < bestDist) { bestDist = dist; best = key; }
-            }
+            var line = _lines[i];
+            if (line.Media != null)
+                foreach (var cell in line.Media)
+                    if (_diagramResults.TryGetValue(cell.Key, out var img) && img.Status == DiagramStatus.Ready) return cell.Key;
+            if (AnchorForRow(i)?.DiagramKey is { } key && _diagramResults.TryGetValue(key, out var result) && result.Status == DiagramStatus.Ready) return key;
         }
-        return best;
+        return null;
     }
 
     /// <summary>Ordered keys of all ready images/diagrams in document order (for n/p in the focus view).</summary>
     private List<string> ReadyImageKeysInOrder()
     {
         var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var line in _lines)
-            if (line.DiagramKey is { } k && !k.StartsWith("reserve:") && !keys.Contains(k)
+        {
+            if (line.Media != null)
+                foreach (var cell in line.Media)
+                    if (cell.Top == 0 && seen.Add(cell.Key) && _diagramResults.TryGetValue(cell.Key, out var img) && img is { Status: DiagramStatus.Ready, Png: not null })
+                        keys.Add(cell.Key);
+            if (line.DiagramKey is { } k && !k.StartsWith("reserve:") && seen.Add(k)
                 && _diagramResults.TryGetValue(k, out var r) && r.Status == DiagramStatus.Ready && r.Png is not null)
                 keys.Add(k);
+        }
         return keys;
     }
 
@@ -1405,12 +1424,14 @@ public sealed partial class TerminalViewer
         switch (key.Kind)
         {
             case KeyKind.Escape: CloseFocusView(); return;
-            case KeyKind.MouseScrollUp: FocusZoom(1); return;
-            case KeyKind.MouseScrollDown: FocusZoom(-1); return;
+            case KeyKind.MouseScrollUp: FocusZoom(key.WheelSteps, key); return;
+            case KeyKind.MouseScrollDown: FocusZoom(-key.WheelSteps, key); return;
             case KeyKind.Down: FocusPan(2, 0); return;
             case KeyKind.Up: FocusPan(-2, 0); return;
-            case KeyKind.Right: FocusPan(0, 4); return;
-            case KeyKind.Left: FocusPan(0, -4); return;
+            case KeyKind.PageDown: FocusStep(1); return;
+            case KeyKind.PageUp: FocusStep(-1); return;
+            case KeyKind.Right: if (_focusZoom <= 0) FocusStep(1); else FocusPan(0, 4); return;
+            case KeyKind.Left: if (_focusZoom <= 0) FocusStep(-1); else FocusPan(0, -4); return;
             case KeyKind.MouseClick: FocusDragBegin(key.MouseRow, key.MouseCol); return;
             case KeyKind.MouseDrag: FocusDragTo(key.MouseRow, key.MouseCol); return;
             case KeyKind.MouseDragEnd: FocusDragTo(key.MouseRow, key.MouseCol); _focusDragging = false; return;
@@ -1422,7 +1443,7 @@ public sealed partial class TerminalViewer
             case 'q': case 'v': CloseFocusView(); return;
             case '+': case '=': FocusZoom(1); return;
             case '-': case '_': FocusZoom(-1); return;
-            case '0': _focusZoom = 0; _focusPanRows = 0; _focusPanCols = 0; _forceHardClear = true; _dirty = true; return;
+            case '0': _focusZoom = 0; _focusPanRows = 0; _focusPanCols = 0; _focusSettleAt = 0; _statusMessage = null; _dirty = true; return;
             case 'j': FocusPan(2, 0); return;
             case 'k': FocusPan(-2, 0); return;
             case 'l': FocusPan(0, 4); return;
@@ -1439,8 +1460,8 @@ public sealed partial class TerminalViewer
         var keys = ReadyImageKeysInOrder();
         if (keys.Count == 0 || _focusKey is null) return;
         int i = keys.IndexOf(_focusKey);
-        int next = ((i + dir) % keys.Count + keys.Count) % keys.Count;
-        if (keys[next] == _focusKey) return;
+        int next = i < 0 ? (dir > 0 ? 0 : keys.Count - 1) : (i + dir + keys.Count) % keys.Count;
+        if (keys[next] == _focusKey) { SetStatus("Only one image ready", 1.5); return; }
         OpenFocusViewForKey(keys[next]);
     }
 
@@ -1451,25 +1472,55 @@ public sealed partial class TerminalViewer
         if (_pendingImages.TryGetValue(_focusKey, out var url)) { Clipboard.Copy(url, _screen); SetStatus("Copied image URL", 2); }
     }
 
-    private void FocusZoom(int delta)
+    private (double Width, double Height)? _measuredPitch;
+    private (double Width, double Height) FocusPitch => _graphicsMode switch
     {
-        int next = Math.Clamp(_focusZoom + delta, 0, 12);
-        if (next == _focusZoom) return;
-        lock (_stateLock) { _focusZoom = next; _forceHardClear = true; _dirty = true; }
+        GraphicsMode.HalfBlock => (1, 2),
+        GraphicsMode.Sixel when _measuredPitch is { } pitch => pitch,
+        _ => (_cellWidthPx, _cellHeightPx)
+    };
+
+    private FocusViewport FocusGeometry(DiagramResult result) => FocusViewport.Fit(
+        Math.Max(1, _screen.Width - 1), Math.Max(1, ViewportHeight), FocusPitch.Width, FocusPitch.Height,
+        result.PixelWidth, result.PixelHeight, _focusZoom, _focusPanCols, _focusPanRows);
+
+    private void FocusZoom(double delta, KeyEvent? pointer = null)
+    {
+        double next = Math.Clamp(_focusZoom + delta, -16, 24);
+        if (Math.Abs(next) < .00001) next = 0;
+        if (next == _focusZoom || _focusKey == null || !_diagramResults.TryGetValue(_focusKey, out var result)) return;
+        var old = FocusGeometry(result);
+        (_focusPanCols, _focusPanRows) = old.ZoomAt(next - _focusZoom,
+            pointer == null ? old.Columns * .5 : pointer.MouseCol + .5,
+            pointer == null ? old.Rows * .5 : pointer.MouseRow + .5);
+        _focusZoom = next;
+        ClampFocus(result);
+        _statusMessage = null;
+        _focusSettleAt = pointer == null ? 0 : Environment.TickCount64 + 120;
+        _dirty = true;
+    }
+
+    private void ClampFocus(DiagramResult result)
+    {
+        var view = FocusGeometry(result);
+        _focusPanCols = view.PanX;
+        _focusPanRows = view.PanY;
     }
 
     private void FocusPan(int deltaRows, int deltaCols)
     {
         lock (_stateLock)
         {
+            if (_focusKey == null || !_diagramResults.TryGetValue(_focusKey, out var result)) return;
             _focusPanRows += deltaRows;
             _focusPanCols += deltaCols;
+            ClampFocus(result);
             _forceHardClear = true;
             _dirty = true;
         }
     }
 
-    /// <summary>Begins a mouse drag-to-pan in the focus view: records the grab point and current pan.</summary>
+    /// <summary>Record the grab point in the focus view.</summary>
     private void FocusDragBegin(int row, int col)
     {
         lock (_stateLock)
@@ -1477,22 +1528,26 @@ public sealed partial class TerminalViewer
             _focusDragging = true;
             _focusDragStartRow = row;
             _focusDragStartCol = col;
-            _focusDragStartPanRows = _focusPanRows;
-            _focusDragStartPanCols = _focusPanCols;
         }
     }
 
     /// <summary>
-    /// Continues a drag-to-pan: the image follows the cursor like a hand tool (drag down reveals the
-    /// top). Pan is derived from the total offset since the grab so it tracks the cursor exactly.
+    /// Consume each delta even at a clamped edge, so reversing direction moves immediately.
     /// </summary>
     private void FocusDragTo(int row, int col)
     {
         if (!_focusDragging) return;
         lock (_stateLock)
         {
-            _focusPanRows = _focusDragStartPanRows - (row - _focusDragStartRow);
-            _focusPanCols = _focusDragStartPanCols - (col - _focusDragStartCol);
+            if (_focusKey == null || !_diagramResults.TryGetValue(_focusKey, out var result)) return;
+            var previous = (_focusPanRows, _focusPanCols);
+            _focusPanRows += _focusDragStartRow - row;
+            _focusPanCols += _focusDragStartCol - col;
+            _focusDragStartRow = row;
+            _focusDragStartCol = col;
+            ClampFocus(result);
+            if (previous == (_focusPanRows, _focusPanCols)) return;
+            _focusSettleAt = Environment.TickCount64 + 120;
             _forceHardClear = true;
             _dirty = true;
         }
@@ -1503,6 +1558,8 @@ public sealed partial class TerminalViewer
         lock (_stateLock)
         {
             _focusMode = false;
+            _focusSettleAt = 0;
+            ClearFocusTexture();
             _focusKey = null;
             _focusDragging = false;
             _focusHiResKey = null;

@@ -49,7 +49,8 @@ named keys (`enter`, `f1`–`f12`, `pageup`) or Vim style (`<C-d>`).
 | --- | --- | --- |
 | `network` | `true` | `false` = offline: no remote images, Kroki or remote documents |
 | `krokiUrl` | `https://kroki.io` | diagram server for kinds without a local tool |
-| `maxWidth` | `0` | centre content at this width (0 = full) |
+| `maxWidth` | `auto` in Masrah, full in classic | Centre a column cap or percentage, e.g. `180` or `"90%"`; `0` fills the pane. |
+| `maxImageRows` | `0` | Fit images to the viewport or cap their height at 1–128 rows. |
 | `rememberPosition` | `true` | resume where you left off |
 | `watch` | `true` | live reload |
 | `graphics` | `auto` | `sixel`, `kitty`, `iterm2`, `half-block`, `none` |

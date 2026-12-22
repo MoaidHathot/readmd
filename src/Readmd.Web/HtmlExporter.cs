@@ -107,7 +107,7 @@ public static partial class HtmlExporter
     }
 
     /// <summary>Replaces <c>url(fonts/X.woff2)</c> in the KaTeX CSS with base64 data URIs.</summary>
-    private static string InlineFonts(string css)
+    internal static string InlineFonts(string css)
     {
         return FontUrlRegex().Replace(css, m =>
         {

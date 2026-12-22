@@ -5,6 +5,9 @@ namespace Readmd.Terminal;
 
 public sealed class TerminalViewerOptions
 {
+    public bool UseMasrah { get; init; }
+    /// <summary>Optional local display math rasterizer, supplied by the CLI.</summary>
+    public Func<string, string, CancellationToken, Task<byte[]?>>? RenderFormula { get; init; }
     public required string FilePath { get; init; }
     public DiagramTheme DiagramTheme { get; init; } = DiagramTheme.Dark;
     public bool DarkTerminal { get; init; } = true;
@@ -28,8 +31,10 @@ public sealed class TerminalViewerOptions
     /// <summary>Invoked when the user presses 'o' to open the current file in the browser.</summary>
     public Func<string, Task>? OpenInBrowser { get; init; }
 
-    /// <summary>Maximum reading width in columns (0 = use the full terminal width). Narrower content is centred.</summary>
-    public int MaxWidth { get; init; }
+    /// <summary>Legacy numeric cap. Zero explicitly requests full width; unset follows the renderer.</summary>
+    public int MaxWidth { get; init; } = -1;
+    public ReadingWidth? PageWidth { get; init; }
+    public int MaxImageRows { get; init; }
 
     /// <summary>Show line numbers in code blocks (a fence's own nonums/showLineNumbers overrides).</summary>
     public bool LineNumbers { get; init; } = true;
@@ -134,6 +139,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
 
     private AnsiScreen _screen = null!;
     private readonly object _stateLock = new();
+    private long _revision;
 
     // Document state
     private string _currentPath;
@@ -155,7 +161,18 @@ public sealed partial class TerminalViewer : IAsyncDisposable
 
     // View state
     private int _scroll;
-    private bool _dirty = true;
+    private volatile bool _dirty = true;
+    private bool IsEditing
+    {
+        get
+        {
+#if MASRAH
+            return _editor != null;
+#else
+            return false;
+#endif
+        }
+    }
     private volatile bool _running = true;
     private readonly CancellationTokenSource _lifetimeCts = new();   // cancels in-flight renders on exit
     private bool _selectionMode;   // mark mode: readmd tracks a drag selection and copies it on right-click
@@ -173,8 +190,8 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     // Search state. Hits reference line OBJECTS so re-projection (folds, image rows) can't stale them.
     private bool _searchMode;
     private string _searchQuery = "";
-    private readonly List<(DisplayLine Line, int Col, int Len)> _searchHits = [];
-    private readonly HashSet<DisplayLine> _hitLines = [];
+    private readonly List<DisplayLine> _searchHits = [];
+    private readonly Dictionary<DisplayLine, List<Highlight>> _hitLines = [];
     private int _searchHitIndex = -1;
 
     // TOC overlay
@@ -188,14 +205,13 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     // the full viewport with zoom + pan, and can hand it off to the OS image viewer or the browser.
     private bool _focusMode;
     private string? _focusKey;
-    private int _focusZoom;       // 0 = fit-to-viewport; each step is +25%
-    private int _focusPanRows;    // vertical pan (rows); positive reveals lower part of the image
-    private int _focusPanCols;    // horizontal pan (cols); positive reveals the right part
+    private double _focusZoom;    // eight detents per doubling, zero = fit
+    private double _focusPanRows, _focusPanCols;
+    private long _focusSettleAt;
 
     // Mouse drag-to-pan state for the focus view (grab and move the enlarged image).
     private bool _focusDragging;
     private int _focusDragStartRow, _focusDragStartCol;
-    private int _focusDragStartPanRows, _focusDragStartPanCols;
 
     // On-demand high-resolution re-render of the focused diagram (mermaid is PNG-only, so zooming in
     // must re-render via the browser backend at a higher scale to stay crisp).
@@ -215,9 +231,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     // Cell pixel geometry (estimated; refined from the terminal's reported window pixel size).
     private int _cellWidthPx = 10;
     private int _cellHeightPx = 20;
-    private int _windowPixelWidth;   // from CSI 14t; 0 = unknown (use estimate)
-    private int _windowPixelHeight;
-    private int _diagramZoom;        // user zoom steps via Ctrl+wheel (-N..+N)
+    private int _diagramZoom;        // inline media steps via Ctrl+wheel or +/-
 
     private string? _statusMessage;
     private DateTime _statusUntil;
@@ -229,7 +243,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         _currentPath = Path.GetFullPath(options.FilePath);
         var root = options.Root is not null ? Path.GetFullPath(options.Root) : Path.GetDirectoryName(_currentPath)!;
         _resolver = new LinkResolver(root);
-        _imageLoader = new Readmd.Diagrams.ImageLoader(root) { AllowRemote = options.AllowNetwork };
+        _imageLoader = new Readmd.Diagrams.ImageLoader(root) { AllowRemote = options.AllowNetwork, PreserveAnimation = options.UseMasrah };
         _theme = options.Theme ?? TerminalTheme.For(options.DarkTerminal);
         _keyMap = options.KeyMap ?? KeyMap.Default;
         _graphicsMode = options.GraphicsMode;
@@ -246,11 +260,20 @@ public sealed partial class TerminalViewer : IAsyncDisposable
 
     public async Task RunAsync()
     {
-        _screen = new AnsiScreen { Colors = _options.Colors, Hyperlinks = _options.Hyperlinks };
+#if MASRAH
+        _screen = _options.UseMasrah ? new MasrahScreen() : new AnsiScreen();
+#else
+        if (_options.UseMasrah) throw new NotSupportedException("Build with MasrahRoot or MasrahVersion to enable the Masrah renderer.");
+        _screen = new AnsiScreen();
+#endif
+        _screen.Colors = _options.Colors;
+        _screen.Hyperlinks = _options.Hyperlinks;
+        KeyReader.TrackHover = _options.UseMasrah;
         _wheelLines = Math.Max(1, _options.WheelLines);
         _watchPaused = !_options.Watch;
         try
         {
+            if (_options.UseMasrah && !OperatingSystem.IsWindows()) _screen.WriteControlNow("\e[?1003h");
             // Paint a minimal frame immediately so the terminal doesn't sit on a blank alternate
             // screen while the first parse/layout runs (large documents can take a moment).
             DrawLoadingFrame();
@@ -258,12 +281,13 @@ public sealed partial class TerminalViewer : IAsyncDisposable
             ApplyStartPosition();
             if (_options.StartInSlides) EnterSlides(startSourceLine: _options.StartLine);
             if (_options.StartWithPicker) ShowDirectoryPicker();
-            else if (_statusMessage is null) SetStatus("press ? for help · f: link hints · Ctrl+P: open file · Enter opens the first link", 5);
+            else if (_statusMessage is null && !_options.UseMasrah) SetStatus("press ? for help · f: link hints · Ctrl+P: open file · Enter opens the first link", 5);
             RenderLoop();
             SavePosition();
         }
         finally
         {
+            KeyReader.TrackHover = false;
             _screen.Dispose();
             AnsiScreen.RestoreInputMode();
         }
@@ -303,6 +327,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     /// <summary>Installs a document from its source text (used by LoadAsync and the test harness).</summary>
     internal void LoadMarkdown(string path, string markdown, bool pushHistory)
     {
+        if (IsEditing) return;
         bool newFile = !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase) || _allLines.Count == 0;
         // In slide mode the layout is one slide, not the document: re-split (a reload may have
         // added/removed slides) and stay on the same slide number.
@@ -318,6 +343,32 @@ public sealed partial class TerminalViewer : IAsyncDisposable
 
         lock (_stateLock)
         {
+            if (IsEditing) return; // a watcher/navigation read may have started before editing
+            _revision++;
+            // A path-relative asset is scoped to this document. Retire old requests and keep
+            // only the current page's media alive. Also clear a stale active-link ordinal.
+            if (newFile)
+            {
+                _diagramResults.Clear();
+                _lastKnownRows.Clear();
+                _lightCardDecision.Clear();
+                _showSource.Clear();
+                _focusMode = false;
+                ClearDiagramCaches();
+                _scroll = 0;
+            }
+            else
+            {
+                foreach (var key in _diagramResults.Keys.ToArray())
+                    if (!parsed.Diagrams.ContainsKey(key) && !parsed.Images.ContainsKey(key) && !parsed.ImageGroups.ContainsKey(key))
+                        _diagramResults.Remove(key);
+            }
+            _expanded = null;
+            _preview = null;
+            _sourceMap = [];
+#if MASRAH
+            _sourceLines = null;
+#endif
             _currentPath = path;
             _currentMarkdown = markdown;
             if (newFile) _foldOverrides.Clear();
@@ -337,9 +388,6 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         _watcher?.Retarget(path);
         KickoffDiagramRenders();
         KickoffHighlights(parsed.PendingHighlights);
-        // The layout changed under any active search: re-run it against the new lines (without
-        // jumping the viewport) so highlights don't point at stale lines.
-        if (_searchQuery.Length > 0) RecomputeSearch(jumpToFirst: false);
     }
 
     /// <summary>
@@ -352,6 +400,17 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     private void ApplyParsed(ParsedDoc parsed, bool keepScrollAnchor)
     {
         var anchor = keepScrollAnchor ? TopAnchor() : null;
+        var passage = keepScrollAnchor && _measured.Width != parsed.Metrics.Width && (uint)_scroll < _lines.Count &&
+            _lines[_scroll].JoinBefore != null ? CapturePoint((_scroll, 0)) : null;
+        var media = keepScrollAnchor ? CaptureMediaAnchor() : null;
+        _measured = parsed.Metrics;
+        _activeLinkOrdinal = -1;
+        _hoverLink = -1;
+        _hintMode = false;
+        var selection = keepScrollAnchor && _selAnchor is { } a ? CapturePoint(a) : null;
+        var cursor = selection != null ? CapturePoint(_selCursor) : null;
+        _selAnchor = null;
+        _flows = null;
         _allLines = parsed.Lines;
         _links = parsed.Links;
         _anchors = parsed.Anchors;
@@ -364,14 +423,26 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         _pendingImageGroups = parsed.ImageGroups;
         _tocIndex = Math.Clamp(_tocIndex, 0, Math.Max(0, _toc.Count - 1));
         _diagramIndents.Clear();
+        _hasTableImages = false;
         foreach (var line in _allLines)
+        {
             if (line.DiagramKey is { } dk && !dk.StartsWith("reserve:")) _diagramIndents.TryAdd(dk, line.DiagramIndent);
+            if (line.Media != null) _hasTableImages = true;
+        }
         ResetFoldState();
         Project(anchor);
+        if (media is { } picture) RestoreMediaAnchor(picture);
+        else if (passage is { } word && RestorePoint(word) is { } point) ScrollTo(point.Line);
+        if (selection is { } s && cursor is { } c && RestorePoint(s) is { } start && RestorePoint(c) is { } end)
+        {
+            _selAnchor = start; _selCursor = end;
+        }
+        if (_searchQuery.Length > 0) RecomputeSearch(jumpToFirst: false);
     }
 
     /// <summary>Indent of each diagram/image anchor (stable across projections; read every frame).</summary>
     private readonly Dictionary<string, int> _diagramIndents = new();
+    private bool _hasTableImages;
 
     /// <summary>Describes what is at the top of the viewport, for re-finding it after a layout change.</summary>
     private (string? HeadingId, int SourceLine, string Text, int Offset)? TopAnchor()
@@ -403,7 +474,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
             {
                 if (_lines[i].PlainText != a.Text) continue;
                 int d = Math.Abs(_lines[i].SourceLine - a.SourceLine);
-                if (d < bestDist) { bestDist = d; best = i; }
+                if (d < bestDist) { bestDist = d; best = i; if (d == 0) break; }
             }
             found = best;
         }
@@ -467,14 +538,20 @@ public sealed partial class TerminalViewer : IAsyncDisposable
             lines.Add(_allLines[i]);
         }
         _lines = lines;
+        _frameHeadingRows = null;
 
-        foreach (var (key, result) in _diagramResults)
-            if (result.Status == DiagramStatus.Ready)
-                ReserveDiagramRows(key, result, adjustScroll: false);
+        if (_graphicsMode != GraphicsMode.None)
+            foreach (var key in _diagramIndents.Keys)
+            {
+                if (!_diagramResults.TryGetValue(key, out var result)) continue;
+                if (result.Status == DiagramStatus.Ready) ReserveDiagramRows(key, result, adjustScroll: false);
+                else if (result.Status == DiagramStatus.Failed && !ShowsSource(key))
+                    ShowDiagramError(key, result.Error, _pendingDiagrams.ContainsKey(key) ? "diagram error" : "image error", result.Text);
+            }
         // Diagrams shown as text that have no raster result yet (graphics: none, or toggled before
         // the render finished) still need their source/box-art rows after a re-projection.
         foreach (var (key, req) in _pendingDiagrams)
-            if (ShowsSource(key) && !(_diagramResults.TryGetValue(key, out var r) && r.Status == DiagramStatus.Ready))
+            if (ShowsSource(key) && (_graphicsMode == GraphicsMode.None || !(_diagramResults.TryGetValue(key, out var r) && r.Status == DiagramStatus.Ready)))
                 ShowDiagramText(key, _diagramResults.TryGetValue(key, out var pr) ? pr.Text : null, req);
 
         if (_slideMode)
@@ -511,7 +588,11 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         ParsedDoc? parsed = null;
         try
         {
-            parsed = ParseToLines(_currentPath, LayoutSource(_currentMarkdown));
+            string text = LayoutSource(_currentMarkdown);
+#if MASRAH
+            if (_editor != null) text = _editor.Text;
+#endif
+            parsed = ParseToLines(_currentPath, text);
             ApplyParsed(parsed, keepScrollAnchor: !_slideMode);
         }
         catch { /* keep old layout */ }
@@ -556,6 +637,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
 
         lock (_highlightGate)
         {
+            _highlightQueue.Clear(); // queued lines belonged to a superseded layout
             foreach (var item in items) _highlightQueue.Enqueue(item);
             if (_highlightWorkerRunning) return;
             _highlightWorkerRunning = true;
@@ -602,6 +684,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
     }
 
     private sealed record ParsedDoc(
+        PageMetrics Metrics,
         IReadOnlyList<DisplayLine> Lines,
         IReadOnlyList<TerminalLink> Links,
         IReadOnlyDictionary<string, int> Anchors,
@@ -614,50 +697,72 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         IReadOnlyDictionary<int, BlockInfo> Blocks,
         IReadOnlyList<FoldRegion> Folds);
 
+    private sealed record SourceSnapshot(string Path, string Markdown, string Body, Markdig.Syntax.MarkdownDocument Ast, DocumentMetadata Meta);
+    private SourceSnapshot? _snapshot;
+    internal int ParseCount { get; private set; }
+
     private ParsedDoc ParseToLines(string path, string markdown)
     {
-        // Parse once with the shared terminal pipeline and derive TOC/title/front-matter from that
-        // same AST — no second parse, and no HTML render that the terminal never displays.
-        var (body, toml) = FrontMatter.StripToml(markdown);
-        var ast = Timing.Measure("parse", () => Markdig.Markdown.Parse(body, TerminalPipeline.For(_options.SmartPunctuation)));
-        var meta = MarkdownRenderer.ExtractMetadata(ast, path, toml);
+        // Keep one document revision. Markdig can lazily create attributes: serialize traversal
+        // of the same AST by the watcher and owner, without taking the viewer lock on parse.
+        var snapshot = Volatile.Read(ref _snapshot);
+        if (snapshot == null || snapshot.Path != path || snapshot.Markdown != markdown)
+        {
+            var (body, toml) = FrontMatter.StripToml(markdown);
+            var ast = Timing.Measure("parse", () => Markdig.Markdown.Parse(body, TerminalPipeline.For(_options.SmartPunctuation)));
+            snapshot = new(path, markdown, body, ast, MarkdownRenderer.ExtractMetadata(ast, path, toml));
+            ParseCount++;
+            Volatile.Write(ref _snapshot, snapshot);
+        }
+        var meta = snapshot.Meta;
         // Code is highlighted in the background (see KickoffHighlights) so the first paint is fast.
-        var renderer = new MarkdownTerminalRenderer(_theme, ContentWidth) { DeferHighlighting = true, LineNumbers = _options.LineNumbers, TabSize = _options.TabSize };
-        var result = Timing.Measure("layout", () => renderer.Render(ast, meta.Toc, meta.FrontMatter, body));
-        return new ParsedDoc(result.Lines, result.Links, result.Anchors, meta.Toc, meta.Title, renderer.PendingDiagrams,
+        var metrics = CurrentMetrics;
+        var renderer = new MarkdownTerminalRenderer(_theme, metrics.Width)
+        {
+            DeferHighlighting = true, LineNumbers = _options.LineNumbers, TabSize = _options.TabSize,
+            ReaderStyle = _options.UseMasrah, RichMedia = _options.UseMasrah && _graphicsMode != GraphicsMode.None,
+            ImageRowLimit = metrics.ImageRows, CellAspect = metrics.Aspect, ImageZoom = MediaScale
+        };
+        MarkdownTerminalRenderer.RenderResult result;
+        lock (snapshot) result = Timing.Measure("layout", () => renderer.Render(snapshot.Ast, meta.Toc, meta.FrontMatter, snapshot.Body));
+        return new ParsedDoc(metrics, result.Lines, result.Links, result.Anchors, meta.Toc, meta.Title, renderer.PendingDiagrams,
             renderer.PendingImages, renderer.PendingImageGroups, renderer.PendingHighlights, result.Blocks, result.Folds);
     }
 
-    /// <summary>
-    /// The width content is laid out to: the terminal width (minus the scrollbar column and any TOC
-    /// sidebar) capped by the configured reading width, if any. Content narrower than the remaining
-    /// space is centred.
-    /// </summary>
-    private int ContentWidth
-    {
-        get
-        {
-            int full = Math.Max(20, _screen.Width - 1 - SidebarWidth);
-            int max = _maxWidthOverride >= 0 ? _maxWidthOverride : _options.MaxWidth;
-            return max > 0 ? Math.Min(full, max) : full;
-        }
-    }
+    private int AvailableWidth => Math.Max(1, _screen.Width - 1 - SidebarWidth - SourceWidth);
+    private ReadingWidth InitialWidth => _options.PageWidth ?? (_options.MaxWidth >= 0 ? ReadingWidth.Columns(_options.MaxWidth)
+        : _options.UseMasrah ? ReadingWidth.Auto : ReadingWidth.Full);
+    private ReadingWidth WidthPolicy => _widthOverride ?? InitialWidth;
+    internal int ContentWidth => WidthPolicy.Resolve(AvailableWidth);
+    internal int ContentOffset => SidebarWidth + (AvailableWidth - ContentWidth) / 2;
 
-    /// <summary>Left margin (columns): the sidebar plus centring of a width-capped document.</summary>
-    private int ContentOffset
+    private readonly record struct PageMetrics(int Width, int ImageRows, double Aspect, int MediaStep);
+    private PageMetrics _measured;
+    private PageMetrics CurrentMetrics => new(ContentWidth, ImageRows, _graphicsMode == GraphicsMode.HalfBlock ? 2 : (double)_cellHeightPx / _cellWidthPx, _diagramZoom);
+    private int BaseImageRows
     {
         get
         {
-            int full = Math.Max(20, _screen.Width - 1 - SidebarWidth);
-            int content = ContentWidth;
-            return SidebarWidth + (content < full ? (full - content) / 2 : 0);
+            int limit = _imageRowsOverride ?? _options.MaxImageRows;
+            if (limit > 0) return Math.Min(128, limit);
+#if MASRAH
+            if (_options.UseMasrah) return Masrah.Markdown.MarkdownOptions.AutomaticImageRows(ViewportHeight);
+#endif
+            return Math.Clamp(ViewportHeight - 2, 8, 30);
         }
     }
+    private double MediaScale => Math.Pow(2, _diagramZoom / 6.0);
+    private int ImageRows => Math.Clamp((int)Math.Round(BaseImageRows * MediaScale), 1, 128);
 
     public async ValueTask DisposeAsync()
     {
         try { _lifetimeCts.Cancel(); } catch { /* ignore */ }
         _watcher?.Dispose();
+        lock (_stateLock)
+        {
+            _revision++;
+            ClearDiagramCaches();
+        }
         if (_imageLoader is not null) await _imageLoader.DisposeAsync();
         _lifetimeCts.Dispose();
     }
@@ -674,9 +779,25 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         if (_watchPaused) return;
         _ = Task.Run(async () =>
         {
-            await LoadAsync(path, pushHistory: false);
-            if (_follow) lock (_stateLock) { _scroll = Math.Max(0, _lines.Count - ViewportHeight); _dirty = true; }
-            SetStatus(_follow ? "Reloaded (following)" : "Reloaded", 1.2);
+            long revision = _revision;
+            string markdown;
+            try { markdown = await DocumentWatcher.ReadWithRetryAsync(path, _lifetimeCts.Token); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or ObjectDisposedException) { return; }
+            lock (_stateLock)
+            {
+                if (_watchPaused || revision != _revision || path != _currentPath || _lifetimeCts.IsCancellationRequested) return;
+#if MASRAH
+                if (_editor != null)
+                {
+                    if (!_editFile!.IsCurrent()) { _editorMessage = "File changed on disk · draft retained"; _dirty = true; }
+                    return;
+                }
+#endif
+                if (markdown == _currentMarkdown) return;
+                LoadMarkdown(path, markdown, pushHistory: false);
+                if (_follow) { _scroll = Math.Max(0, _lines.Count - ViewportHeight); _dirty = true; }
+                SetStatus(_follow ? "Reloaded (following)" : "Reloaded", 1.2);
+            }
         });
     }
 }

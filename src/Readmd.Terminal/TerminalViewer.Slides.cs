@@ -48,7 +48,7 @@ public sealed partial class TerminalViewer
             _slideMode = true;
             _slideStarted = DateTime.UtcNow;
             _slideClockMinute = -1;
-            _searchQuery = ""; _searchHits.Clear(); _searchHitIndex = -1;
+            _searchQuery = ""; _searchHits.Clear(); _hitLines.Clear(); _searchHitIndex = -1;
         }
         ShowSlide(index, 0);
         SetStatus(deck.Count == 1 ? "Slides: one slide (separate slides with --- or <!-- slide -->)  Ctrl+S exits" : $"Slides: {deck.Count}  n/p·Space move, N notes, Ctrl+S exits", 3);
@@ -62,9 +62,12 @@ public sealed partial class TerminalViewer
         {
             _slideMode = false;
             _showNotes = false;
+            _revision++;
+            _diagramRequested.Clear();
             Relayout();
             _scroll = 0;
         }
+        KickoffDiagramRenders();
         GoToSourceLine(line);
         SetStatus("Slides off", 1.5);
     }
@@ -94,6 +97,7 @@ public sealed partial class TerminalViewer
         {
             _slideIndex = index;
             _slideStep = step;
+            _revision++;
             parsed = ParseToLines(_currentPath, LayoutSource(_currentMarkdown));
             ApplyParsed(parsed, keepScrollAnchor: false);
             _scroll = 0;

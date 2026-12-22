@@ -44,8 +44,17 @@ public sealed class ReadmdConfig
     /// <summary>Inline-graphics mode for the terminal: "sixel", "half-block", "none", or "auto".</summary>
     [JsonPropertyName("graphics")] public string? Graphics { get; set; }
 
-    /// <summary>Maximum reading width in columns for the terminal (0/absent = full width). Narrower content is centred.</summary>
-    [JsonPropertyName("maxWidth")] public int? MaxWidth { get; set; }
+    /// <summary>A fixed cap, percentage of the pane, auto margins, or full width.</summary>
+    [JsonPropertyName("maxWidth")] public ReadingWidth? PageWidth { get; set; }
+
+    /// <summary>Compatibility for applications using the original numeric config property.</summary>
+    [JsonIgnore] public int? MaxWidth
+    {
+        get => PageWidth?.ColumnLimit;
+        set => PageWidth = value is int n ? ReadingWidth.Columns(n) : null;
+    }
+
+    [JsonPropertyName("maxImageRows")] public int? MaxImageRows { get; set; }
 
     /// <summary>Show line numbers in code blocks (default true).</summary>
     [JsonPropertyName("lineNumbers")] public bool? LineNumbers { get; set; }
@@ -126,7 +135,8 @@ public sealed class ReadmdConfig
             KrokiUrl = overrides.KrokiUrl ?? KrokiUrl,
             KrokiFallback = overrides.KrokiFallback ?? KrokiFallback,
             Graphics = overrides.Graphics ?? Graphics,
-            MaxWidth = overrides.MaxWidth ?? MaxWidth,
+            PageWidth = overrides.PageWidth ?? PageWidth,
+            MaxImageRows = overrides.MaxImageRows ?? MaxImageRows,
             LineNumbers = overrides.LineNumbers ?? LineNumbers,
             TabSize = overrides.TabSize ?? TabSize,
             SmartPunctuation = overrides.SmartPunctuation ?? SmartPunctuation,
