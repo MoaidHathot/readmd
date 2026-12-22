@@ -28,16 +28,20 @@ try {
     if (!$CompareArchive) {
         $v = $version.ToLowerInvariant()
         $url = "https://api.nuget.org/v3-flatcontainer/readmd/$v/readmd.$v.nupkg"
-        $deadline = [DateTime]::UtcNow.AddMinutes(18)
+        # NuGet validation can take tens of minutes after a successful 201 Created.
+        $deadline = [DateTime]::UtcNow.AddMinutes(60)
+        $interval = 15
         do {
             $status = 0
             try {
                 $response = Invoke-WebRequest -Uri $url -TimeoutSec 60 -OutFile $remote -PassThru -SkipHttpErrorCheck
                 $status = $response.StatusCode
-            } catch [System.Net.Http.HttpRequestException] { Write-Warning 'Waiting for NuGet.org.' }
+            } catch [System.Net.Http.HttpRequestException], [System.OperationCanceledException] { Write-Warning 'NuGet.org request failed; retrying.' }
             if ($status -eq 200) { break }
             if ($status -notin 0,404,429 -and $status -lt 500) { throw "Unexpected NuGet response: $status" }
-            Start-Sleep -Seconds 20
+            Write-Host "Waiting for readmd $version to be indexed; checking again in $interval seconds."
+            Start-Sleep -Seconds $interval
+            $interval = [Math]::Min(60, $interval * 2)
         } while ([DateTime]::UtcNow -lt $deadline)
         if ($status -ne 200) { throw "readmd $version was not indexed within the verification window." }
     }
