@@ -108,9 +108,7 @@ public sealed partial class TerminalViewer
             { SetStatus("Disk file unavailable: " + ex.Message, 4); }
         }
         DiscardDraftImages();
-#if MASRAH_CONTENT
         _editor.Dispose();
-#endif
         _editor = null; _editFile = null;
         _confirmClose = _previewOnly = false;
         _sourcePane = _previousSource; _sidebar = _previousSidebar;
@@ -188,18 +186,10 @@ public sealed partial class TerminalViewer
         { ScrollBy(key.Kind == KeyKind.MouseScrollDown ? _wheelLines : -_wheelLines); return; }
         var input = EditorInput(key);
         if (input == null) return;
-#if MASRAH_CONTENT
         var before = editor.Revision;
-#else
-        var before = editor.Text;
-#endif
         _editorMessage = null;
         if (!editor.Handle(input) && input is PasteInput or KeyInput { IsText: true }) _editorMessage = "Document size limit reached";
-#if MASRAH_CONTENT
         if (before != editor.Revision) _previewAt = Environment.TickCount64 + 60;
-#else
-        if (!ReferenceEquals(before, editor.Text)) _previewAt = Environment.TickCount64 + 60;
-#endif
         else if (_previewAt == long.MaxValue) FollowEditor();
     }
 
@@ -248,23 +238,24 @@ public sealed partial class TerminalViewer
         string prefix = $" EDIT{(editor.Modified ? "*" : "")}  {editor.Line}:{editor.Column}  ";
         string text = _confirmClose ? (width < 48 ? "S save D drop Esc back" : " Unsaved changes   S save & close   D discard   Esc keep editing") :
             _previewOnly ? $" PREVIEW   {_editorMessage ?? "Ctrl+P / Esc return to editing"}" :
-            prefix + (_editorMessage ?? EditorHints(width - prefix.Length, OperatingSystem.IsWindows()));
+            prefix + (_editorMessage ?? EditorHints(width - prefix.Length));
         text = TextWidth.TrimToWidth(text, width);
         _screen.MoveTo(ViewportHeight, 0).Reset().SetForeground(_confirmClose ? _theme.Accent : _theme.Text)
             .SetBackground(_theme.BackgroundElevated).Write(text).Write(new string(' ', width - TextWidth.Of(text))).Reset();
     }
 
-    internal static string EditorHints(int room, bool windows)
+    private static readonly string[] EditorHintChoices = [
+        "Ctrl+S/F2 save   Ctrl+V paste  F6 image  F7 file   Ctrl+Z/Y undo/redo   Ctrl+P/F4 preview   Esc close",
+        "Ctrl+S save  Ctrl+V paste  F6 image  F7 file  Ctrl+P preview  Esc close",
+        "F2 save  Ctrl+V paste  F6 image  F7 file  F4 preview  Esc",
+        "F2 save  Ctrl+V/F6 image  F7 file  Esc", "Ctrl+V/F6 image  F7 file", "F6 image F7 file", "F7 file"
+    ];
+
+    internal static string EditorHints(int room)
     {
-        string paste = windows ? "Ctrl+V paste  F6 image  F7 file" : "Terminal paste  F7 image file";
-        string image = windows ? "Ctrl+V/F6 image  F7 file" : "F7 image file";
-        string[] choices = [
-            $"Ctrl+S/F2 save   {paste}   Ctrl+Z/Y undo/redo   Ctrl+P/F4 preview   Esc close",
-            $"Ctrl+S save  {paste}  Ctrl+P preview  Esc close",
-            $"F2 save  {paste}  F4 preview  Esc",
-            $"F2 save  {image}  Esc", image, windows ? "F6 image F7 file" : "F7 image", windows ? "F6 image" : "F7 file"
-        ];
-        return choices.FirstOrDefault(s => s.Length <= room) ?? "";
+        foreach (var hint in EditorHintChoices)
+            if (hint.Length <= room) return hint;
+        return "";
     }
 }
 #endif

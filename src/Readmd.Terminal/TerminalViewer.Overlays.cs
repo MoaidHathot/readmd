@@ -258,9 +258,9 @@ public sealed partial class TerminalViewer
             {
                 ("V", "colored source alongside preview"), ("i", "edit · Ctrl-S save · Esc close"),
                 ("F4", "editor: toggle full preview"),
-                OperatingSystem.IsWindows() ? ("Ctrl-V/F6", "editor: paste / image only") : ("paste", "editor: use terminal paste"),
+                ("Ctrl-V/F6", "editor: paste / image only"),
                 ("F7", "editor: import image file"),
-                ("E", "expand code or table"), ("P", "pause / resume GIFs")
+                ("E", "expand code or table"), ("P", "pause / resume GIF and WebP")
             }) } : Array.Empty<(string, (string, string)[])>(),
             ("VIEW", new[]
             {

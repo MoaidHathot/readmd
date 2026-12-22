@@ -44,7 +44,7 @@ internal static class KeyReader
     {
         lock (GeometryGate)
         {
-#if MASRAH_CONTENT
+#if MASRAH
             var pitch = Masrah.TerminalGeometry.Resolve(columns, rows, new(cw, ch), WindowPixelSize);
             return (pitch.Width, pitch.Height);
 #else
@@ -608,7 +608,7 @@ internal static class KeyReader
 
     // Classic Win32 uses WHEEL_DELTA (120), including fractional or batched detents.
     // ConPTY's InputStateMachineEngine synthesizes +/-0x80 for one SGR wheel report.
-#if MASRAH_CONTENT
+#if MASRAH
     internal static double WindowsWheelSteps(short delta) => Masrah.MouseInput.WindowsSteps(delta);
 #else
     internal static double WindowsWheelSteps(short delta) => delta is 128 or -128 ? 1 : Math.Abs((int)delta) / 120.0;

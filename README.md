@@ -14,7 +14,7 @@ dnx readmd report.md --browser       # view in the browser (full fidelity)
 | How | Command |
 | --- | --- |
 | Run once, no install (.NET 10 SDK) | `dnx readmd README.md` |
-| Masrah preview | `dnx readmd@0.10.0-preview.1 -- --masrah --offline README.md` |
+| Masrah preview | `dnx readmd@0.10.0-preview.2 -- --masrah --offline README.md` |
 | .NET global tool | `dotnet tool install -g readmd` |
 | Standalone binary (no .NET needed) | Download `readmd-<version>-<os>-<arch>.zip`/`.tar.gz` from the [releases](https://github.com/MoaidHathot/readmd/releases) and put `readmd` on your `PATH` |
 | Scoop (Windows) | `scoop install https://github.com/MoaidHathot/readmd/releases/latest/download/readmd.json` |
@@ -51,7 +51,7 @@ Standalone builds are self-contained single-file executables for Windows, Linux 
 The prerelease includes both readers. Add `--masrah` to use [Masrah](https://github.com/MoaidHathot/Masrah) for native graphics, responsive galleries and local editing. Try `V` for source, `i` to edit, and `v` to inspect an image.
 
 ```sh
-dotnet tool install -g readmd --version 0.10.0-preview.1
+dotnet tool install -g readmd --version 0.10.0-preview.2
 readmd --masrah --offline --background solid README.md
 ```
 
@@ -65,7 +65,7 @@ dotnet src/Readmd.Cli/bin/Release/net10.0/readmd.dll --masrah --offline --root "
 
 For a package-only build, use `-p:WithMasrah=true` for the pinned release dependencies, or `-p:MasrahVersion=<exact-version>` instead of `MasrahRoot`. The ordinary source build is classic only. Set `--background solid` for exact theme colors. Try 120×40 or larger.
 
-![readmd with native heading typography, TextMate code, an alert, and two real images inside a table](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.1/samples/masrah.png)
+![readmd with native heading typography, TextMate code, an alert, and two real images inside a table](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.2/samples/masrah.png)
 
 | Control | Effect in the Masrah reader |
 | --- | --- |
@@ -75,18 +75,18 @@ For a package-only build, use `-p:WithMasrah=true` for the pinned release depend
 | `Ctrl`+wheel or `+` / `-` | Resize inline images, diagrams and galleries. `:zoom reset` restores the base size. |
 | `v` or click an unlinked image | Inspect at full size. Wheel to zoom around the pointer, drag to pan, `0` to fit, Esc to return. |
 | `E` | Expand the top code block or table. Use arrows to pan, `w` to wrap, `y` to copy, Esc to return. Code headers also have **Copy** and **Expand** actions. |
-| `P` | Pause or resume visible GIFs. `NO_MOTION` or `REDUCE_MOTION` starts paused. |
+| `P` | Pause or resume visible GIF and WebP animations. `NO_MOTION` or `REDUCE_MOTION` starts paused. |
 | Pointer | Hover for link destinations; click a footnote for a preview, Enter to jump. Click or drag the scrollbar to move through a long document. |
 
 ### Live editing
 
-![Syntax-colored Markdown and its live preview](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.1/samples/masrah-editor.png)
+![Syntax-colored Markdown and its live preview](https://raw.githubusercontent.com/MoaidHathot/readmd/v0.10.0-preview.2/samples/masrah-editor.png)
 
 Open a local Markdown document with `--masrah`. Press `i` directly, or `V` and then `i`. The block cursor shows the insertion point. In edit mode `q`, `:`, `V` and the reading shortcuts insert ordinary text. `EDIT*` marks unsaved work.
 
 * Use the arrows, Home/End, Page Up/Down and mouse to move. Shift selects, Ctrl+A selects all, Ctrl+Z undoes and Ctrl+Y redoes. Tab inserts a literal tab. Click the preview to jump to the corresponding source line.
 * **Ctrl+S** or **F2** saves. **Ctrl+P** or **F4** switches to a full preview and back. Narrow windows use the whole view for the editor. Outside edit mode, Ctrl+S toggles slides as before.
-* **Ctrl+V** pastes a Windows clipboard image, or text if no image is available, when the terminal forwards the keystroke. [Windows Terminal](https://learn.microsoft.com/windows/terminal/customize-settings/actions#paste) normally handles Ctrl+V itself and sends only text. Use **F6** to paste a screenshot directly. Terminal-supplied text is always inserted as text.
+* **Ctrl+V** pastes a clipboard image, or text if no image is available, when the terminal forwards the keystroke. [Windows Terminal](https://learn.microsoft.com/windows/terminal/customize-settings/actions#paste) normally handles Ctrl+V itself and sends only text. Use **F6** to paste a screenshot directly. The clipboard belongs to the machine running readmd. It uses Windows or macOS system facilities, `wl-paste` on Wayland or `xclip` on X11. Terminal-supplied text is always inserted as text.
 * **F7** imports a local PNG, JPEG, WebP or BMP on any platform. Type or paste a path and press Enter. Relative paths start beside the document.
 * **Esc** leaves editing. With unsaved changes, choose `S` to save and close, `D` to discard, or Esc to continue. A changed disk file blocks saving and the draft stays open. Use Ctrl+A, Ctrl+C to copy it before discarding if needed.
 
@@ -114,7 +114,7 @@ On supported terminals, headings use negotiated OSC 66 sizing or a native Skia r
 
 For development, run `dotnet test tests/Readmd.Tests -c Release "-p:MasrahRoot=$masrah"`. The Masrah checkout includes a [PTY comparison and visual checks](https://github.com/MoaidHathot/Masrah/blob/main/docs/Markdown.md).
 
-With the newer Masrah content sources the adapter also uses the shared persistent editor buffer, fractional image geometry, shaped headings, WebP animation and explicit platform clipboard providers. Pass `-p:MasrahContent=true` alongside `-p:MasrahVersion=<matching development version>` to build against local packages instead. `READMD_SCROLL_REGIONS=1` opts into verified full-width text scrolling on compatible terminals. The source checkout is required for development APIs beyond the published preview.
+The preview uses Masrah 0.6 for its persistent editor buffer, fractional image geometry, shaped headings, WebP animation and platform clipboard providers. Document editing is in `Masrah.Markdown`, clipboard integration in `Masrah.Hosting` and native typography in `Masrah.Media`. `READMD_SCROLL_REGIONS=1` opts into verified full-width text scrolling on compatible terminals.
 
 ## Usage
 
@@ -449,7 +449,7 @@ dotnet run --project src/Readmd.Cli -- samples/demo.md --browser  # browser
 
 # Pack & install the tool locally
 dotnet pack src/Readmd.Cli -c Release -p:WithMasrah=true -o artifacts/nupkg
-dotnet tool install --tool-path artifacts/bin --source artifacts/nupkg readmd --version 0.10.0-preview.1
+dotnet tool install --tool-path artifacts/bin --source artifacts/nupkg readmd --version 0.10.0-preview.2
 ```
 
 `samples/demo.md` exercises every feature (TOC, tables, task lists, alerts, code, mermaid, D2, math, multi-file links). CI builds and tests both configurations on Windows, macOS and Linux, then installs and exercises the packed tool. See [publishing a release](packaging/RELEASING.md).

@@ -7,8 +7,11 @@ $packages = @(Get-ChildItem -LiteralPath $Feed -File -Filter '*.nupkg')
 if ($packages.Count -ne 1 -or $packages[0].Name -cne "readmd.$version.nupkg") { throw 'Expected exactly one versioned readmd tool.' }
 $zip = [IO.Compression.ZipFile]::OpenRead($packages[0].FullName)
 try {
-    foreach ($name in 'DotnetToolSettings.xml','readmd.dll','Readmd.Terminal.dll','Masrah.dll','Masrah.Markdown.dll','Masrah.Imaging.Stb.dll') {
+    foreach ($name in 'DotnetToolSettings.xml','readmd.dll','Readmd.Terminal.dll','Masrah.dll','Masrah.Markdown.dll','Masrah.Imaging.Stb.dll','Masrah.Hosting.dll','Masrah.Media.dll') {
         if (!$zip.GetEntry("tools/net10.0/any/$name")) { throw "Tool is missing $name" }
+    }
+    foreach ($name in 'Masrah.Documents.dll','Masrah.Clipboard.dll') {
+        if ($zip.GetEntry("tools/net10.0/any/$name")) { throw "Unexpected obsolete assembly: $name" }
     }
 } finally { $zip.Dispose() }
 

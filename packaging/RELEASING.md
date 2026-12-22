@@ -7,7 +7,7 @@ The release entry point is [release.yml](../.github/workflows/release.yml). Ordi
 3. At the tested commit, create and push only the matching tag:
 
    ```powershell
-   $version = ./packaging/release-version.ps1 -Tag v0.10.0-preview.1
+   $version = ./packaging/release-version.ps1 -Tag v0.10.0-preview.2
    git tag -a "v$version" -m "readmd $version"
    git push origin "v$version"
    ```

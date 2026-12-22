@@ -30,7 +30,7 @@ public sealed record DiagramResult(
 
     /// <summary>Original encoded GIF, only retained by a viewer that requested motion.</summary>
     public byte[]? AnimatedGif { get; init; }
-#if MASRAH_CONTENT
+#if MASRAH
     public byte[]? AnimatedWebP { get; init; }
 #endif
 

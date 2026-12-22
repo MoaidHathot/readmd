@@ -1,5 +1,4 @@
 #if MASRAH
-using System.Buffers.Binary;
 using System.Text.RegularExpressions;
 using Readmd.Terminal;
 using SkiaSharp;
@@ -171,7 +170,7 @@ public sealed class LiveEditorTests : IDisposable
     {
         var view = Open();
         var requests = new List<ClipboardRequest>();
-        var text = Clipboard.DecodeText(System.Text.Encoding.Unicode.GetBytes("First\r\nمرحبا 👋\0unused"));
+        const string text = "First\r\nمرحبا 👋";
         view.ReadClipboard = request => { requests.Add(request); return new(Text: text); };
         view.Press("i ctrl+a ctrl+v");
         Assert.Equal("First\nمرحبا 👋", view.Editor!.Text);
@@ -198,11 +197,12 @@ public sealed class LiveEditorTests : IDisposable
         var bar = view.FrameText().Last();
         Assert.Contains("F7", bar);
         Assert.Contains("save", bar);
-        if (OperatingSystem.IsWindows()) { Assert.Contains("Ctrl+V", bar); Assert.Contains("F6 image", bar); }
+        Assert.Contains("Ctrl+V", bar);
+        Assert.Contains("F6 image", bar);
         view.Resize(48, 20);
         Assert.Contains("F7", view.FrameText().Last());
-        Assert.Contains("F6 image", TerminalViewer.EditorHints(24, true));
-        Assert.DoesNotContain("F6", TerminalViewer.EditorHints(128, false));
+        Assert.Contains("F6 image", TerminalViewer.EditorHints(24));
+        Assert.Contains("F7", TerminalViewer.EditorHints(10));
     }
 
     [Fact]
@@ -300,31 +300,6 @@ public sealed class LiveEditorTests : IDisposable
         Assert.Contains(view.FrameText(), row => row.Contains("symbolic link"));
         Assert.Equal(Original, File.ReadAllText(FileName));
         Assert.Empty(target.GetFiles());
-    }
-
-    [Fact]
-    public void ClipboardDibHandlesPaddedBottomUpAndTopDownWithExplicitAlpha()
-    {
-        var dib = new byte[48];
-        static void Put(byte[] bytes, int offset, int value) => BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offset), value);
-        Put(dib, 0, 40); Put(dib, 4, 1); Put(dib, 8, 2);
-        dib[12] = 1; dib[14] = 24; dib[40] = 255; dib[46] = 255;
-        using var rgb = SKBitmap.Decode(EditorImage.DecodeDib(dib).Png);
-        Assert.Equal(SKColors.Red, rgb.GetPixel(0, 0));
-        Assert.Equal(SKColors.Blue, rgb.GetPixel(0, 1));
-        dib[14] = 32; // BI_RGB: zero padding must not erase the entire screenshot.
-        using var xrgb = SKBitmap.Decode(EditorImage.DecodeDib(dib).Png);
-        Assert.Equal(SKColors.Red, xrgb.GetPixel(0, 0));
-        Assert.Throws<InvalidDataException>(() => EditorImage.DecodeDib(dib.AsSpan(0, 47)));
-        Put(dib, 4, int.MaxValue);
-        Assert.Throws<InvalidDataException>(() => EditorImage.DecodeDib(dib));
-        var v5 = new byte[132];
-        Put(v5, 0, 124); Put(v5, 4, 1); Put(v5, 8, -2); v5[12] = 1; v5[14] = 32;
-        Put(v5, 16, 3); Put(v5, 40, 0xff0000); Put(v5, 44, 0xff00); Put(v5, 48, 0xff); Put(v5, 52, unchecked((int)0xff000000));
-        v5[124] = 255; v5[127] = 128; v5[130] = 255; v5[131] = 255;
-        using var rgba = SKBitmap.Decode(EditorImage.DecodeDib(v5).Png);
-        Assert.Equal(new SKColor(0, 0, 255, 128), rgba.GetPixel(0, 0));
-        Assert.Equal(SKColors.Red, rgba.GetPixel(0, 1));
     }
 
     public void Dispose() => dir.Delete(true);

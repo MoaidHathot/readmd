@@ -9,9 +9,7 @@ namespace Readmd.Terminal;
 
 public sealed partial class TerminalViewer
 {
-#if MASRAH_CONTENT
     private Masrah.Media.Typography? _typography;
-#endif
     private readonly Dictionary<(string, int, int, int, Rgb, Rgb, bool), RgbImage> _titles = [];
     private readonly Dictionary<(string, Rgb, Rgb), RgbImage?> _formulas = [];
     private readonly HashSet<(string, Rgb, Rgb)> _typesetting = [];
@@ -52,30 +50,17 @@ public sealed partial class TerminalViewer
             var key = (text, line.HeadingLevel, _cellWidthPx, _cellHeightPx, _theme.Text, ImagePaper, alpha);
             if (!_titles.TryGetValue(key, out var image))
             {
-                // Use shaped visual order for mixed Arabic/Latin captions. If the font lacks a
-                // glyph, let the terminal's normal fallback fonts display the whole title.
+                // Measure in visual order. Typography handles shaping and fallback faces.
                 string visual = Bidi.NeedsLayout(text) ? Bidi.Visual(text) : text;
                 using var face = SKTypeface.FromFamilyName(OperatingSystem.IsWindows() ? "Segoe UI" : "sans-serif", SKFontStyle.Bold);
                 using var font = new SKFont(face, _cellHeightPx * (line.HeadingLevel == 1 ? 1.55f : 1.21f)) { Edging = SKFontEdging.Antialias };
-#if !MASRAH_CONTENT
-                if (!font.ContainsGlyphs(visual)) continue;
-#endif
                 font.MeasureText(visual, out SKRect bounds);
                 int cols = (int)Math.Ceiling((bounds.Width + 6) / _cellWidthPx);
                 int h = _cellHeightPx * 2;
                 if (cols < 1 || cols > ContentWidth || cols * _cellWidthPx > 2048 || bounds.Height > h) continue;
-#if MASRAH_CONTENT
                 _typography ??= new();
                 image = _typography.Rasterize(text, cols * _cellWidthPx, h, MasrahScreen.ToInk(_theme.Text), MasrahScreen.ToInk(ImagePaper),
                     new(face.FamilyName, font.Size, Bold: true, Transparent: alpha));
-#else
-                using var bmp = new SKBitmap(cols * _cellWidthPx, h);
-                using var canvas = new SKCanvas(bmp);
-                canvas.Clear(alpha ? SKColors.Transparent : ToSkColor(ImagePaper));
-                using var paint = new SKPaint { IsAntialias = true, Color = ToSkColor(_theme.Text) };
-                canvas.DrawText(visual, 2 - bounds.Left, (h - bounds.Height) / 2 - bounds.Top, SKTextAlign.Left, font, paint);
-                image = MasrahScreen.Raster(bmp, MasrahScreen.ToInk(ImagePaper));
-#endif
                 if (_titles.Count >= 16) _titles.Clear();
                 _titles.Add(key, image);
             }
@@ -169,14 +154,12 @@ public sealed partial class TerminalViewer
         }
         private IEnumerable<AnimationFrame> Frames()
         {
-#if MASRAH_CONTENT
             if (data.AsSpan().StartsWith("RIFF"u8))
             {
                 var decoder = new Masrah.Media.SkiaDecoder { ContrastCards = false };
                 var info = decoder.Probe(data);
                 return decoder.Frames(data, new("webp", info.Width, info.Height, matte)).Select(f => new AnimationFrame(f.Image, f.Duration));
             }
-#endif
             return StbImage.Gif(data, matte);
         }
         public void Dispose() { frames?.Dispose(); frames = null; }
@@ -190,11 +173,7 @@ public sealed partial class TerminalViewer
 
     private bool DrawAnimation(MasrahScreen screen, DiagramResult result, Rect box, int height)
     {
-#if MASRAH_CONTENT
         if ((result.AnimatedGif ?? result.AnimatedWebP) is not { } gif || Glyphs.Ascii) return false;
-#else
-        if (result.AnimatedGif is not { } gif || Glyphs.Ascii) return false;
-#endif
         if (!_clips.TryGetValue(result.Key, out var clip) || clip.Source != gif)
         {
             clip?.Dispose();

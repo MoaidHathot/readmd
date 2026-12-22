@@ -9,7 +9,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>readmd</ToolCommandName>
     <PackageId>readmd</PackageId>
-    <Version>0.10.0-preview.1</Version>
+    <Version>0.10.0-preview.2</Version>
     <InformationalVersion>$(Version)</InformationalVersion>
     <!-- Keep the version line clean ("readmd 0.4.0"): don't let SourceLink append a +commit suffix
          to the informational version, which Program.cs reads for the branded version output. -->

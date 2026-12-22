@@ -762,7 +762,7 @@ public sealed partial class TerminalViewer : IAsyncDisposable
         {
             _revision++;
             ClearDiagramCaches();
-#if MASRAH_CONTENT
+#if MASRAH
             _typography?.Dispose(); _typography = null;
 #endif
         }

@@ -6,7 +6,7 @@ namespace Readmd.Tests;
 
 public class RelativeMediaTests
 {
-#if MASRAH_CONTENT
+#if MASRAH
     [Fact]
     public async Task WebpMotionUsesTheOriginalFramesOnlyWhenRequested()
     {

@@ -341,7 +341,7 @@ public sealed partial class TerminalViewer
             bool anyDiagramVisible = _visibleMedia.Count != 0;
             bool overlayOpen = _helpMode || _tocMode || _paletteMode || (_commandMode && !_options.UseMasrah) || (_slideMode && _showNotes);
             bool scrolled = _scroll != _lastDrawScroll;
-#if MASRAH_CONTENT
+#if MASRAH
             if (scrolled && _lastDrawScroll >= 0 && !overlayOpen && _screen is MasrahScreen moving)
                 moving.ScrollHint(height, _scroll - _lastDrawScroll);
 #endif
